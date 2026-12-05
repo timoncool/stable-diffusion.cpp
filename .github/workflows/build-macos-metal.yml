@@ -1,6 +1,8 @@
 name: Build macOS Metal engine
 
 on:
+  push:
+    branches: [studio]
   workflow_dispatch:
     inputs:
       ref:
