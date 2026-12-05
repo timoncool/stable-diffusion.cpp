@@ -1,11 +1,13 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "httplib.h"
+// cpp-httplib must include Winsock2 before other headers include windows.h.
+#include "server_access.h"
 
 #include "async_jobs.h"
 #include "common/common.h"
@@ -39,6 +41,7 @@ static void parse_args(int argc,
         ctx_params.get_options(),
         default_gen_params.get_options(),
     };
+    svr_params.add_access_options(options_vec[0], options_vec);
 
     if (!parse_options(argc, argv, options_vec)) {
         print_usage(argv[0], options_vec);
@@ -78,8 +81,8 @@ int main(int argc, const char** argv) {
     ctx_params.lora_model_dir.clear();
     SDGenerationParams default_gen_params;
 
-    sd_set_log_callback(sd_log_cb, (void*)&svr_params);
     parse_args(argc, argv, svr_params, ctx_params, default_gen_params);
+    const LogCallbackRegistration log_callback(sd_log_cb, &svr_params);
 
     LOG_VERBOSE("version: %s", version_string().c_str());
     LOG_VERBOSE("%s", sd_get_system_info());
@@ -94,22 +97,15 @@ int main(int argc, const char** argv) {
 
     SDOptPtr sd_ctx_params = ctx_params.to_context_opt();
     ServerModels models;
-    if (!ctx_params.model_path.empty() || !ctx_params.diffusion_model_path.empty()) {
-        const auto started = std::chrono::steady_clock::now();
-        models.context.reset(create_sd_context(sd_ctx_params));
-        if (models.context) {
-            try {
-                prepare_native_context(models, svr_params, ctx_params, true);
-            } catch (const std::exception& error) {
-                LOG_ERROR("Model preparation failed: %s", error.what());
-                models.context.reset();
-            }
-        }
-        models.status["load_elapsed_seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    models.context.reset(create_sd_context(sd_ctx_params));
+    if (!models.context) {
+        LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
+        return 1;
     }
-
-    if ((!ctx_params.model_path.empty() || !ctx_params.diffusion_model_path.empty()) && !models.context) {
-        LOG_ERROR("sd_ctx_create failed");
+    try {
+        configure_server_file_access(models, svr_params, ctx_params);
+    } catch (const std::exception& error) {
+        LOG_ERROR("Context setup failed: %s", error.what());
         return 1;
     }
 
@@ -147,24 +143,7 @@ int main(int argc, const char** argv) {
 
     std::thread async_worker(async_job_worker, std::ref(runtime));
 
-    httplib::Server svr;
-
-    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
-        std::string origin = req.get_header_value("Origin");
-        if (origin.empty()) {
-            origin = "*";
-        }
-        res.set_header("Access-Control-Allow-Origin", origin);
-        res.set_header("Access-Control-Allow-Credentials", "true");
-        res.set_header("Access-Control-Allow-Methods", "*");
-        res.set_header("Access-Control-Allow-Headers", "*");
-
-        if (req.method == "OPTIONS") {
-            res.status = 204;
-            return httplib::Server::HandlerResponse::Handled;
-        }
-        return httplib::Server::HandlerResponse::Unhandled;
-    });
+    SDHttpServer svr(svr_params);
 
     std::string index_html;
 #ifdef HAVE_INDEX_HTML
@@ -173,6 +152,7 @@ int main(int argc, const char** argv) {
     index_html = "Stable Diffusion Server is running";
 #endif
     register_index_endpoints(svr, svr_params, index_html);
+    register_media_view_endpoint(svr, svr_params.media_view, models.file_access.output);
     register_openai_api_endpoints(svr, runtime);
     register_sdapi_endpoints(svr, runtime);
     register_sdcpp_api_endpoints(svr, runtime);

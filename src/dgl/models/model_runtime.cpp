@@ -104,6 +104,7 @@ namespace sd::dgl::models {
         if (model == nullptr) {
             return true;
         }
+        model->set_linear_i8_enabled(params.linear_i8);
         // Keep tensor metadata alive until ModelManager unregisters the resource.
         Model::RunnerRegistration registration{[model] { model->runner_end(); }, {}};
         if constexpr (std::is_base_of_v<GGMLRunner, T> || std::is_same_v<T, Conditioner> ||
@@ -217,6 +218,7 @@ namespace sd::dgl::models {
             split_device_limits.emplace_back(backend, 0);
         }
         model_.model_weights->set_split_buffer_type(main_backend, split_buft, split_device_limits);
+        model->set_linear_i8_enabled(false);
 
         std::map<std::string, ggml_tensor*> split_tensors;
         if constexpr (std::is_base_of_v<Conditioner, T>) {
@@ -306,7 +308,7 @@ namespace sd::dgl::models {
 
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
-        model_.model_weights->set_layer_split(true);
+        model_.model_weights->set_layer_split(true, module_backends);
         const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
                                                 backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();
@@ -413,10 +415,10 @@ namespace sd::dgl::models {
         const auto& loader   = model_.model_weights->loader();
         const bool row_split = mode != LORA_APPLY_AT_RUNTIME && split_active(SDSplitMode::ROW);
         if (mode == LORA_APPLY_IMMEDIATELY) {
-            const auto& tensors = loader.get_tensor_storage_map();
+            const auto& tensors     = loader.get_tensor_storage_map();
             apply_lora_immediately_ = !row_split &&
                                       std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
-                                          return entry.second.is_int8_tensorwise || entry.second.w4_convrot_kind;
+                                          return entry.second.w4_convrot_kind != 0;
                                       });
         } else {
             apply_lora_immediately_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split) == LORA_APPLY_IMMEDIATELY;

@@ -76,12 +76,21 @@ The example loads `../models/loras/marblesh.safetensors` or
 
 There are two ways to apply LoRA: **immediately** and **at_runtime**. You can specify it using the `--lora-apply-mode` parameter.
 
-The default **auto** mode chooses **immediately** for unquantized weights on
-the compute backend without row splitting. It chooses **at_runtime** for
-quantized, offloaded, or row-split weights. For scripts, see
+The default **auto** mode chooses **immediately** for unquantized and INT8
+tensorwise weights on the compute backend without row splitting. It chooses
+**at_runtime** for other quantized formats, offloaded weights, or row-split
+weights. For scripts, see
 [DGL LoRA combinations](../dgl.md#lora-combinations).
 
 The **immediately** mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage.
+For INT8 tensorwise and convrot weights, **immediately** merges and requantizes
+the affected weights. Requantizing can round away updates smaller than half an INT8
+step, so adapters with small updates can lose most or all of their effect; use
+**at_runtime** for them. See the [INT8 convrot guide](../guides/int8_convrot.md).
+When the weights fill the `--max-vram` budget, **immediately** can merge a few
+weights at a time. Merged weights that have to leave VRAM use temporary RAM,
+including with `--params-backend disk`. If the merge cannot fit, increasing the
+memory budget or choosing **at_runtime** can help.
 In contrast, the **at_runtime** mode provides better compatibility and higher precision, but inference may be slower and memory usage may be higher in some cases.
 
 ## Notes and limitations
