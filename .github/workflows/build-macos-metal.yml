@@ -36,7 +36,7 @@ jobs:
             -DSD_BUILD_SHARED_GGML_LIB=ON \
             -DBUILD_SHARED_LIBS=ON \
             -DGGML_BACKEND_DL=ON \
-            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
             -DSD_GGML_LIB_PREFIX=sd- \
             -DGGML_NATIVE=OFF \
             -DSD_METAL=ON \
@@ -52,21 +52,26 @@ jobs:
           STAGE="stage-macos-metal"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
-          find build/bin -maxdepth 1 -name '*.dylib' \( -type f -o -type l \) -exec cp -a {} "$STAGE/" \;
+          find build/bin -maxdepth 1 \( -name '*.dylib' -o -name '*.so' \) \( -type f -o -type l \) -exec cp -a {} "$STAGE/" \;
           ls -la "$STAGE"
 
           # Verify required libraries exist and have no absolute/runner/homebrew links or bare libggml.dylib
           test -f "$STAGE/libstable-diffusion.dylib"
-          test -f "$STAGE/libsd-ggml.dylib"
-          test -f "$STAGE/libsd-ggml-base.dylib"
-          test -f "$STAGE/libggml-metal.dylib"
-          test -f "$STAGE/libggml-cpu.dylib"
+          test -e "$STAGE/libsd-ggml.dylib"
+          test -e "$STAGE/libsd-ggml-base.dylib"
+          test -f "$STAGE/libggml-metal.so"
+          cpu_variants="$(ls "$STAGE"/libggml-cpu*.so 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$cpu_variants" -lt 1 ]; then
+            echo "[ERROR] No libggml-cpu*.so backend variants present in stage"
+            exit 1
+          fi
           if ls "$STAGE"/libggml.dylib "$STAGE"/libggml-base.dylib 2>/dev/null; then
             echo "[ERROR] Unprefixed libggml*.dylib present in stage"
             exit 1
           fi
 
-          for lib in "$STAGE"/*.dylib; do
+          shopt -s nullglob
+          for lib in "$STAGE"/*.dylib "$STAGE"/*.so; do
             if [ -L "$lib" ]; then continue; fi
             echo "=== otool -L $lib ==="
             otool -L "$lib"

@@ -25,7 +25,7 @@ goto :setup_%BACKEND%
 
 :setup_cuda13
 set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3"
-call "%VCVARS%" >nul
+call "%VCVARS%" -vcvars_ver=14.44 >nul
 set "PATH=%CUDA_PATH%\bin;%PATH%"
 set "CUDA_ARGS=-DSD_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_GRAPHS=ON -DCMAKE_CUDA_RUNTIME_LIBRARY=Static -DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90-real;120a-real"
 goto :configure
@@ -52,25 +52,31 @@ goto :configure
 where cl >nul 2>&1 || (echo [ERROR] MSVC is not set up for %BACKEND% & exit /b 1)
 cd /d "%~dp0.."
 for /f %%c in ('git rev-parse --short^=7 HEAD') do set "COMMIT=%%c"
-echo [..] source %COMMIT%, %BACKEND%
+set "FRESH="
+if not exist "%BUILD%\CMakeCache.txt" set "FRESH=--fresh"
+set "CCACHE_ARGS="
+where ccache >nul 2>&1 && set "CCACHE_ARGS=-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+set "JOBS=24"
+if defined CUDA_ARGS set "JOBS=18"
+echo [..] source %COMMIT%, %BACKEND% (jobs %JOBS%)
 if defined CUDA_ARGS (
-  cmake --fresh -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  cmake %FRESH% -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
     -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON ^
     -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DSD_GGML_LIB_PREFIX=sd- ^
     -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=ON -DGGML_OPENMP=ON ^
-    -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+    -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl %CCACHE_ARGS% ^
     "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%\bin\nvcc.exe" ^
     %CUDA_ARGS% > "%OUT%-cmake.log" 2>&1 || (echo [ERROR] configure, see %OUT%-cmake.log & exit /b 1)
 ) else (
-  cmake --fresh -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  cmake %FRESH% -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
     -DSD_BUILD_EXAMPLES=OFF -DSD_BUILD_SHARED_LIBS=ON -DSD_BUILD_SHARED_GGML_LIB=ON -DBUILD_SHARED_LIBS=ON ^
     -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DSD_GGML_LIB_PREFIX=sd- ^
     -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=ON -DGGML_OPENMP=ON ^
-    -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+    -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl %CCACHE_ARGS% ^
     %FLAGS% > "%OUT%-cmake.log" 2>&1 || (echo [ERROR] configure, see %OUT%-cmake.log & exit /b 1)
 )
 echo [..] build (log %OUT%-build.log)
-start "" /b /belownormal /wait cmake --build "%BUILD%" -j 8 > "%OUT%-build.log" 2>&1 || (echo [ERROR] build, see %OUT%-build.log & exit /b 1)
+cmake --build "%BUILD%" -j %JOBS% > "%OUT%-build.log" 2>&1 || (echo [ERROR] build, see %OUT%-build.log & exit /b 1)
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%" || exit /b 1
 for %%f in ("%BUILD%\bin\*.dll") do if exist "%%f" copy /y "%%f" "%OUT%\" >nul

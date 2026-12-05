@@ -11,14 +11,19 @@ if [ "${1:-}" = "--inside" ]; then
   export DEBIAN_FRONTEND=noninteractive
   echo "[..] packages ($build)"
   apt-get update -q >/dev/null
-  apt-get install -y -q --no-install-recommends build-essential cmake ninja-build git ca-certificates file >/dev/null
+  apt-get install -y -q --no-install-recommends build-essential cmake ninja-build git ca-certificates file ccache >/dev/null
+  export CCACHE_DIR="/cache/ccache-$build"
+  mkdir -p "$CCACHE_DIR"
+  jobs=24
   case "$build" in
     cuda13)
+      jobs=16
       flags=(-DSD_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_GRAPHS=ON \
         "-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90-real;120a-real" \
         "-DCMAKE_INSTALL_RPATH=\$ORIGIN;\$ORIGIN/../../cuda13-runtime")
       ;;
     cuda12)
+      jobs=16
       flags=(-DSD_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_GRAPHS=ON \
         "-DCMAKE_CUDA_ARCHITECTURES=52-real;60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;120a-real" \
         "-DCMAKE_INSTALL_RPATH=\$ORIGIN;\$ORIGIN/../../cuda12-runtime")
@@ -45,7 +50,7 @@ if [ "${1:-}" = "--inside" ]; then
   cp -a /src/. /cache/src-$build/
   cd /cache/src-$build
   commit="$(git -c safe.directory='*' rev-parse --short=7 HEAD)"
-  echo "[..] source $commit ($build)"
+  echo "[..] source $commit ($build, jobs $jobs)"
 
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DSD_BUILD_EXAMPLES=OFF \
@@ -58,12 +63,14 @@ if [ "${1:-}" = "--inside" ]; then
     -DGGML_NATIVE=OFF \
     -DGGML_LLAMAFILE=ON \
     -DGGML_OPENMP=ON \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
     "${flags[@]}" > /out/cmake-$build.log 2>&1 \
     || { echo "[ERROR] cmake"; tail -40 /out/cmake-$build.log; exit 1; }
 
-  cmake --build build --config Release -j 8 > /out/build-$build.log 2>&1 \
+  cmake --build build --config Release -j "$jobs" > /out/build-$build.log 2>&1 \
     || { echo "[ERROR] build"; tail -50 /out/build-$build.log; exit 1; }
 
   stage=/cache/stage-$build && rm -rf "$stage" && mkdir -p "$stage"
@@ -74,6 +81,12 @@ if [ "${1:-}" = "--inside" ]; then
   test -f "$stage/libstable-diffusion.so"
   test -e "$stage/libsd-ggml.so"
   test -e "$stage/libsd-ggml-base.so"
+  if [ "$build" = "cuda13" ] || [ "$build" = "cuda12" ]; then
+    test -f "$stage/libggml-cuda.so"
+  fi
+  if [ "$build" = "vulkan" ]; then
+    test -f "$stage/libggml-vulkan.so"
+  fi
   if ls "$stage"/libggml.so* "$stage"/libggml-base.so* 2>/dev/null; then
     echo "[ERROR] unprefixed libggml.so found in stage"
     exit 1

@@ -1284,9 +1284,9 @@ struct LLMEmbedder : public Conditioner {
             prompt_template_encode_start_idx = 0;
             max_length                       = 4096;
             prompt                           = system_prefix("<|im_start|>user\n");
-            prompt_attn_range.first          = static_cast<int>(prompt.size());
+            // Taken literally without (weight)/[weight] syntax because MOSS layout prompts are JSON arrays.
             prompt += conditioner_params.text;
-            prompt_attn_range.second = static_cast<int>(prompt.size());
+            prompt_attn_range = {0, 0};
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
         } else if (version == VERSION_NUCLEUS_IMAGE) {
             prompt_template_encode_start_idx = 0;
