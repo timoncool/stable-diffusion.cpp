@@ -1,0 +1,92 @@
+name: Build macOS Metal engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (defaults to current branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  macos-metal:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+          submodules: recursive
+
+      - name: Configure and build Metal shared engine
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          echo "[..] Building stable-diffusion.cpp $COMMIT for macOS arm64 Metal"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DSD_BUILD_EXAMPLES=OFF \
+            -DSD_BUILD_SHARED_LIBS=ON \
+            -DSD_BUILD_SHARED_GGML_LIB=ON \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DSD_GGML_LIB_PREFIX=sd- \
+            -DGGML_NATIVE=OFF \
+            -DSD_METAL=ON \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_ACCELERATE=ON \
+            -DGGML_OPENMP=OFF
+          cmake --build build --config Release -j "$(sysctl -n hw.ncpu)"
+
+      - name: Stage, audit rpaths, and archive
+        run: |
+          set -euo pipefail
+          STAGE="stage-macos-metal"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          find build/bin -maxdepth 1 -name '*.dylib' \( -type f -o -type l \) -exec cp -a {} "$STAGE/" \;
+          ls -la "$STAGE"
+
+          # Verify required libraries exist and have no absolute/runner/homebrew links or bare libggml.dylib
+          test -f "$STAGE/libstable-diffusion.dylib"
+          test -f "$STAGE/libsd-ggml.dylib"
+          test -f "$STAGE/libsd-ggml-base.dylib"
+          test -f "$STAGE/libggml-metal.dylib"
+          test -f "$STAGE/libggml-cpu.dylib"
+          if ls "$STAGE"/libggml.dylib "$STAGE"/libggml-base.dylib 2>/dev/null; then
+            echo "[ERROR] Unprefixed libggml*.dylib present in stage"
+            exit 1
+          fi
+
+          for lib in "$STAGE"/*.dylib; do
+            if [ -L "$lib" ]; then continue; fi
+            echo "=== otool -L $lib ==="
+            otool -L "$lib"
+            if otool -L "$lib" | grep -E '/Users/|/opt/homebrew/|/usr/local/|@rpath/libggml\.|@rpath/libggml-base\.'; then
+              echo "[ERROR] Bad install name or dependency in $lib"
+              exit 1
+            fi
+          done
+
+          ARCHIVE="sd-${COMMIT}-macos-metal-arm64.tar.gz"
+          tar -czf "$ARCHIVE" -C "$STAGE" .
+          shasum -a 256 "$ARCHIVE" | tee "${ARCHIVE}.sha256"
+          stat -f '%z %N' "$ARCHIVE"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "[OK] $ARCHIVE"
+
+      - name: Upload macOS Metal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-${{ env.COMMIT }}-macos-metal-arm64
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+          retention-days: 14
