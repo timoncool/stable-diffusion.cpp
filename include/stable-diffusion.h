@@ -67,6 +67,14 @@ SD_API const char* sd_get_last_error(void);
 // Returns NULL on failure; see sd_get_last_error().
 SD_API const char* sd_get_generation_metadata(const char* source);
 
+// Reads container metadata from an encoded image or video held in memory.
+// Returns UTF-8 JSON with "format", "entries" and "dgl". dgl.status is
+// "found" (with "source"), "missing", "invalid" or, with format "unknown",
+// "unsupported". Does not execute the embedded source. Borrowed until the next
+// call to this function on the same thread. Returns NULL for malformed
+// containers or invalid arguments; see sd_get_last_error().
+SD_API const char* sd_read_media_metadata(const void* data, size_t size, bool include_raw);
+
 // File access for generation and DGL contexts
 
 typedef enum {
@@ -280,10 +288,15 @@ enum sd_log_level_t {
     SD_LOG_ERROR
 };
 
-// Log callbacks run on the library's output thread. Keep data valid until the callback is cleared or replaced.
 typedef void (*sd_log_cb_t)(enum sd_log_level_t level, const char* text, void* data);
-// Calls from application threads wait for queued output. Call outside locks the previous callback may need.
-SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data);
+// Set use_output_thread to queue callbacks on the library's output thread.
+// Otherwise, each callback runs on its emitting thread and may run concurrently
+// with other log callbacks. A NULL callback clears the registration.
+// Ordinary calls drain queued logs and wait for the previous callback to finish.
+// Calls from a log callback or the output thread skip these waits and discard
+// pending deliveries to the previous callback. Keep its data valid until any
+// invocations already in flight finish. Call outside locks the callback may need.
+SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data, bool use_output_thread);
 
 typedef struct {
     int frame_count;
@@ -359,6 +372,12 @@ SD_API void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data
 
 SD_API sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* opt, sd_upscaler_t** out);
 SD_API void sd_upscaler_free(sd_upscaler_t* upscaler);
+// Same registration and console progress options as sd_ctx_set_progress_callback.
+SD_API sd_status_t sd_upscaler_set_progress_callback(
+    sd_upscaler_t* upscaler,
+    sd_generation_progress_cb_t callback,
+    void* userdata,
+    const sd_progress_options_t* options);
 SD_API sd_status_t sd_upscale(sd_upscaler_t* upscaler, const sd_upscale_opt_t* opt, sd_result_t** out);
 SD_API int sd_upscaler_get_scale(const sd_upscaler_t* upscaler);
 
@@ -377,7 +396,8 @@ SD_API sd_dgl_ctx_t* sd_dgl_ctx_create_once(void);
 SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Sets options on an idle context: max_vram, max_ram, conditioning_cache_size, batched_cfg,
 // n_threads, auto_fit, enable_mmap, eager_load, disable_prefetch, disable_segmented_compute,
-// embed_metadata (default on; controls generation metadata in DGL image/video saves).
+// embed_metadata (default on for DGL image/video saves) and log_execution_time
+// (default on for total DGL graph execution time).
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
 

@@ -21,13 +21,35 @@
 #include <unistd.h>
 #endif
 
+int DGLModeParams::add_script_input(int argc, const char** argv, int index) {
+    const auto arg   = index + 1 < argc ? argv_to_utf8(index + 1, argv) : std::string{};
+    const auto equal = arg.find('=');
+    if (equal == std::string::npos || equal == 0) {
+        LOG_ERROR("--dgl-input requires NAME=TEXT or NAME=@PATH");
+        return -1;
+    }
+    const auto name = arg.substr(0, equal);
+    auto value      = arg.substr(equal + 1);
+    const bool file = value.size() > 1 && value[0] == '@' && value[1] != '@';
+    if (value == "@") {
+        LOG_ERROR("--dgl-input '%s' requires a path after @", name.c_str());
+        return -1;
+    }
+    if (!value.empty() && value[0] == '@')
+        value.erase(0, 1);
+    if (!script_inputs.emplace(name, DGLScriptInput{file, std::move(value)}).second) {
+        LOG_ERROR("duplicate DGL input '%s'", name.c_str());
+        return -1;
+    }
+    return 1;
+}
+
 ArgOptions DGLModeParams::get_options() {
     ArgOptions options;
     options.string_options = {
         {"", "--script", "path to the .dgl program", 0, &script_path},
         {"", "--write-builtins", "write the DGL built-in catalog to a file", 0, &write_builtins_path},
         {"", "--check-builtins", "verify a file against the DGL built-in catalog", 0, &check_builtins_path},
-        {"", "--max-ram", "limit DGL context weight residency in GiB", 0, &max_ram},
     };
     options.bool_options = {
         {"", "--check", "check the DGL script without loading models", true, &check_only},
@@ -49,6 +71,8 @@ ArgOptions DGLModeParams::get_options() {
              }
              return 1;
          }},
+        {"", "--dgl-input", "pass a fn main parameter: NAME=TEXT for a string, NAME=@PATH for a file's bytes, NAME=@@TEXT for text starting with @ (repeatable)",
+         [this](int argc, const char** argv, int index) { return add_script_input(argc, argv, index); }},
         {"", "--run-once", "on|off (default: on). Release DGL models after their last use when on",
          [this](int argc, const char** argv, int index) {
              const std::string_view value = index + 1 < argc ? argv[index + 1] : "";
@@ -73,13 +97,13 @@ ArgOptions DGLModeParams::get_options() {
 
 bool DGLModeParams::has_options() const {
     return !script_path.empty() || !write_builtins_path.empty() || !check_builtins_path.empty() ||
-           !tensor_paths.empty() || !script_args.empty() || !max_ram.empty() || check_only || run_once.has_value() ||
+           !tensor_paths.empty() || !script_args.empty() || !script_inputs.empty() || check_only || run_once.has_value() ||
            list_builtins || download.has_options();
 }
 
 bool DGLModeParams::validate() const {
-    if (script_path.empty() && !script_args.empty()) {
-        LOG_ERROR("--dgl-arg requires --script");
+    if (script_path.empty() && (!script_args.empty() || !script_inputs.empty())) {
+        LOG_ERROR("--dgl-arg and --dgl-input require --script");
         return false;
     }
     const int actions = int(!script_path.empty()) + int(!write_builtins_path.empty()) + int(!check_builtins_path.empty()) + int(list_builtins);
@@ -87,8 +111,8 @@ bool DGLModeParams::validate() const {
         LOG_ERROR("DGL mode requires exactly one of --script, --list-builtins, --write-builtins and --check-builtins");
         return false;
     }
-    if (script_path.empty() && (check_only || run_once.has_value() || !tensor_paths.empty() || !max_ram.empty())) {
-        LOG_ERROR("--check, --run-once, --tensor and --max-ram require --script");
+    if (script_path.empty() && (check_only || run_once.has_value() || !tensor_paths.empty())) {
+        LOG_ERROR("--check, --run-once and --tensor require --script");
         return false;
     }
     if (script_path.empty() && download.has_options()) {
@@ -278,8 +302,30 @@ int DGLModeParams::run(const SDContextParams& options,
         std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
         if (!script_args.empty())
             apply_dgl_args(source, script_args);
+        std::vector<std::string> input_files;
+        input_files.reserve(script_inputs.size());
+        std::vector<sd_dgl_input_t> inputs;
+        inputs.reserve(script_inputs.size());
+        for (const auto& [name, input] : script_inputs) {
+            sd_dgl_input_t binding{};
+            binding.name = name.c_str();
+            if (input.file) {
+                std::ifstream input_file(std::filesystem::u8path(input.value), std::ios::binary);
+                if (!input_file)
+                    throw std::runtime_error("cannot open DGL input file '" + input.value + "'");
+                auto& bytes = input_files.emplace_back(std::istreambuf_iterator<char>(input_file), std::istreambuf_iterator<char>());
+                if (input_file.bad())
+                    throw std::runtime_error("cannot read DGL input file '" + input.value + "'");
+                binding.kind        = SD_DGL_INPUT_BYTES;
+                binding.value.bytes = {bytes.data(), bytes.size()};
+            } else {
+                binding.kind         = SD_DGL_INPUT_STRING;
+                binding.value.string = input.value.c_str();
+            }
+            inputs.push_back(binding);
+        }
         if (check_only || download.autodl.value_or(false))
-            check_dgl(sd_dgl_check(source.c_str(), false) == SD_STATUS_OK);
+            check_dgl(sd_dgl_check_inputs(source.c_str(), inputs.data(), inputs.size()) == SD_STATUS_OK);
         if (check_only) {
             std::cout << "DGL syntax and types are valid. Models were not loaded.\n";
             return 0;
@@ -304,10 +350,8 @@ int DGLModeParams::run(const SDContextParams& options,
             check_dgl(sd_dgl_ctx_set_progress_callback(context.get(), callback, userdata, &progress) == SD_STATUS_OK);
         }
         check_dgl(sd_dgl_ctx_set(context.get(), "embed_metadata", embed_metadata ? "on" : "off"));
-        if (!max_ram.empty())
-            check_dgl(sd_dgl_ctx_set(context.get(), "max_ram", max_ram.c_str()));
         sd_dgl_result_t* raw_result = nullptr;
-        const auto status = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
+        const auto status           = sd_dgl_run(context.get(), source.c_str(), inputs.data(), inputs.size(), &raw_result);
         log_callback.flush();
         check_dgl(status == SD_STATUS_OK);
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
@@ -328,6 +372,16 @@ int DGLModeParams::run(const SDContextParams& options,
                     std::cout << '\n';
             }
             return 0;
+        }
+        if (type == "dict") {
+            const auto* root = sd_dgl_result_root(result.get());
+            for (size_t i = 0; i < sd_dgl_value_count(root); ++i) {
+                const auto* field = sd_dgl_value_at(root, i);
+                const auto* name  = sd_dgl_value_name(field);
+                const auto* value = name && sd_dgl_value_kind(field) == SD_DGL_VALUE_STRING ? sd_dgl_result_tensor(result.get(), name) : nullptr;
+                if (value)
+                    LOG_INFO("%s: %.*s", name, int(sd_tensor_byte_size(value)), static_cast<const char*>(sd_tensor_data(value)));
+            }
         }
         const size_t count = sd_dgl_result_count(result.get());
         LOG_VERBOSE("Result: %s, tensors: %zu", type.c_str(), count);
