@@ -23,10 +23,15 @@ Before analyzing or modifying the repository:
 5. Prefer the smallest change that fits the existing architecture.
 6. Report focused verification and mention any tests not run.
 
+On the Art Studio fork (`timoncool/stable-diffusion.cpp`, branch `studio`),
+an assigned development or upstream sync task authorizes scoped commits and
+normal pushes to that branch after verification. No per-commit approval is
+needed. Preserve unrelated local changes. Report the pushed revision and tests.
+
 Agents must not:
 
-* Run `git push`, create PRs, or submit issue/PR comments on the user's behalf.
-* Create commits unless the user explicitly requests that specific commit.
+* Force-push, push to upstream, create tags or releases, open PRs, or post
+  issue/PR comments without a separate request from the owner.
 * Modify `ggml/`, `thirdparty/`, or `examples/server/frontend/` unless
   explicitly requested and necessary.
 * Read large local model files or tokenizer vocabulary files.
