@@ -10,6 +10,7 @@
 #include "core/backend_fit.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/block.hpp"
+#include "model/vae/vae_tile_scope.hpp"
 #include "model/vae/vae_tiling.hpp"
 #include "model_manager.h"
 #include "runtime/tiling.h"
@@ -20,7 +21,6 @@ enum class VAEPosterior { ModelDefault,
 
 struct VAE : public GGMLRunner {
 protected:
-    bool (*cancel_probe)() noexcept = nullptr;
     SDVersion version;
     std::string weight_prefix;
     bool scale_input                                      = true;
@@ -78,6 +78,9 @@ protected:
             plan,
             output_scale,
             [&](const sd::Tensor<float>& input_tile, const VAETemporalTile& tile) {
+                if (cancel_probe && cancel_probe()) {
+                    return sd::Tensor<float>();
+                }
                 LOG_VERBOSE("%s temporal tile %d/%d: input frames [%lld, %lld)",
                             get_desc().c_str(),
                             tile.index + 1,
@@ -137,6 +140,7 @@ protected:
                                     bool decode_graph,
                                     const sd::TilingConfig& tiling_params,
                                     const char* error_message,
+                                    bool auto_end,
                                     bool silent = false) {
         auto on_processing = [&](const sd::Tensor<float>& input_tile) {
             // Return through normal axis restoration and runner cleanup before DGL throws.
@@ -148,6 +152,9 @@ protected:
                 input_tile,
                 decode_graph ? VAETemporalDirection::DECODE : VAETemporalDirection::ENCODE,
                 tiling_params);
+            if (cancel_probe && cancel_probe()) {
+                return sd::Tensor<float>();
+            }
             if (output_tile.empty()) {
                 LOG_ERROR("%s", error_message);
                 return sd::Tensor<float>();
@@ -163,19 +170,22 @@ protected:
         // Full-width axes wrap in convolutions; split axes wrap between tiles.
         set_circular_axes(circular_x && p_tile_size_w >= latent_width,
                           circular_y && p_tile_size_h >= latent_height);
-        auto output = ::process_tiles_2d(input,
-                                         output_width,
-                                         output_height,
-                                         scale,
-                                         p_tile_size_w,
-                                         p_tile_size_h,
-                                         tile_overlap_factor,
-                                         circular_x && p_tile_size_w < latent_width,
-                                         circular_y && p_tile_size_h < latent_height,
-                                         on_processing,
-                                         silent);
-        set_circular_axes(original_circular_x, original_circular_y);
-        return output;
+        return sd::run_vae_tiles(
+            [&] {
+                return ::process_tiles_2d(input,
+                                          output_width,
+                                          output_height,
+                                          scale,
+                                          p_tile_size_w,
+                                          p_tile_size_h,
+                                          tile_overlap_factor,
+                                          circular_x && p_tile_size_w < latent_width,
+                                          circular_y && p_tile_size_h < latent_height,
+                                          on_processing,
+                                          silent);
+            },
+            [&] { set_circular_axes(original_circular_x, original_circular_y); },
+            [&] { runner_end(); }, auto_end);
     }
 
 public:
@@ -287,7 +297,8 @@ public:
                                        circular_y,
                                        false,
                                        tiling_params,
-                                       "vae encode compute failed while processing a tile");
+                                       "vae encode compute failed while processing a tile",
+                                       auto_end);
             } else {
                 output = compute_with_temporal_tiling(n_threads,
                                                       input,
@@ -390,6 +401,7 @@ public:
                 true,
                 tiling_params,
                 "vae decode compute failed while processing a tile",
+                auto_end,
                 silent);
         } else {
             output = compute_with_temporal_tiling(n_threads,

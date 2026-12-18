@@ -30,6 +30,7 @@ namespace sd {
         bool no_return = false;
         // The caller retries capacity failures with less work, so they are not logged as errors.
         bool capacity_failure_recoverable = false;
+        bool (*cancel_probe)() noexcept   = nullptr;
         std::function<bool()> read_outputs;
     };
 

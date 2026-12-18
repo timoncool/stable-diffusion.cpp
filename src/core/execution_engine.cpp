@@ -488,6 +488,17 @@ namespace sd {
                 }
             },
             &before_compute);
+        // The scheduler borrows a stack object, including on exceptional exit.
+        struct CallbackGuard {
+            ggml_backend_sched_t scheduler;
+            void clear() {
+                if (scheduler) {
+                    ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+                    scheduler = nullptr;
+                }
+            }
+            ~CallbackGuard() { clear(); }
+        } callback_guard{scheduler};
 #else
         weights.submit_queued(sd::weights::UploadPhase::BeforeCompute);
 #endif
@@ -496,7 +507,7 @@ namespace sd {
             manager_->residency().prefetch_next_model();
         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
 #ifndef SD_USE_UPSTREAM_GGML
-        ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
+        callback_guard.clear();
 #endif
         if (status == GGML_STATUS_SUCCESS) {
             // Pageable uploads fill host staging buffers on this thread.
@@ -504,7 +515,10 @@ namespace sd {
             if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
                 manager_->residency().prefetch_next_model();
         }
-        session_.workspace_.synchronize();
+        if (!session_.workspace_.synchronize()) {
+            record_failure(AllocStatus::Failed);
+            return false;
+        }
         if (status != GGML_STATUS_SUCCESS) {
             last_compute_status_ = status;
             LOG_ERROR("%s compute failed: %s", task_.description.c_str(), ggml_status_to_string(status));
@@ -552,7 +566,17 @@ namespace sd {
     }
 
     bool GraphExecution::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
-        if (!assign_graph_cut_layer_split_backends(graph)) {
+        // Return through SegmentCleanup rather than throwing from a backend
+        // callback. A submitted graph still drains before its buffers are freed.
+        auto aborted = [&] {
+            if (!task_.cancel_probe || !task_.cancel_probe()) {
+                return false;
+            }
+            last_compute_status_ = GGML_STATUS_ABORTED;
+            failure_             = AllocStatus::Failed;
+            return true;
+        };
+        if (aborted() || !assign_graph_cut_layer_split_backends(graph)) {
             return false;
         }
         const auto params       = collect_used_param_tensors(graph);
@@ -625,6 +649,9 @@ namespace sd {
             }
         };
         for (size_t index = 0; index < plan.segments.size(); ++index) {
+            if (aborted()) {
+                return false;
+            }
             const auto& segment = plan.segments[index];
             const bool last     = index + 1 == plan.segments.size();
             auto fail_segment   = [&](const char* phase) {
@@ -679,8 +706,8 @@ namespace sd {
             session_.cut_cache_.bind_outputs(cache_outputs, &unused_cut_outputs);
             unused_cut_outputs.clear();
             auto measurement = segmented ? measure(segment_graph, &cache_outputs) : full_measurement;
-            if (!session_.workspace_.prepare(measurement)) {
-                last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+            if (auto status = session_.workspace_.prepare(measurement); status != AllocStatus::Success) {
+                record_failure(status);
                 return fail_segment("workspace preparation");
             }
             // The extension plan takes its scratch from the pool only at dispatch.
@@ -741,8 +768,8 @@ namespace sd {
                 segment_progress.weights_ready(ready);
             }
             // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
-            if (!session_.workspace_.prepare(measurement)) {
-                last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
+            if (auto status = session_.workspace_.prepare(measurement); status != AllocStatus::Success) {
+                record_failure(status);
                 return fail_segment("workspace preparation");
             }
             const auto capacity = ensure_capacity();
@@ -797,6 +824,9 @@ namespace sd {
                 record_failure(allocated_capacity);
                 return fail_segment("allocated capacity check");
             }
+            if (aborted()) {
+                return false;
+            }
             copy_data_to_backend_tensor(segment_graph);
             if (segmented && session_.prefetch_enabled_) {
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
@@ -812,8 +842,14 @@ namespace sd {
             }
             LOG_DEBUG("%s executing segment %zu/%zu: %s", task_.description.c_str(),
                       index + 1, plan.segments.size(), segment.group_name.c_str());
+            if (aborted()) {
+                return false;
+            }
             if (!execute_segment(segment_graph, n_threads, weights)) {
                 return fail_segment("execution");
+            }
+            if (aborted()) {
+                return false;
             }
             auto cache_status = session_.cache_.capture(segment_graph);
             if (cache_status == AllocStatus::Success) {
@@ -1020,13 +1056,7 @@ namespace sd {
         if (session.executing_ || task.graph == nullptr || !start(session)) {
             return {};
         }
-        session.executing_ = true;
-        // A failed cache commit or workspace release can unwind into the runner's
-        // GraphEndGuard. It must see an idle session before discarding the graph.
-        struct ExecutionGuard {
-            bool& executing;
-            ~ExecutionGuard() noexcept { executing = false; }
-        } guard{session.executing_};
+        ExecutionGuard guard(session.executing_);
         ComputeResult result;
         try {
             GraphExecution execution(*this, session, task);
@@ -1042,15 +1072,18 @@ namespace sd {
                       ggml_backend_name(session.backend_));
         }
         if (!session.workspace_.segment_end()) {
-            result.status  = GGML_STATUS_FAILED;
-            result.failure = AllocStatus::Failed;
+            // A backend failure supersedes any recoverable capacity error,
+            // including the OOM message consumed by the VAE retry path.
+            result = {};
         }
         const bool success = result.status == GGML_STATUS_SUCCESS;
         session.cache_.graph_end(success);
         session.cut_cache_.clear();
         if (!success) {
             result.output = {};
-            session.workspace_.release();
+            if (!session.workspace_.release()) {
+                result = {};
+            }
         }
         session.executing_ = false;
         sync_residency(session);

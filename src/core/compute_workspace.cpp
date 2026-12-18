@@ -4,6 +4,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -15,13 +16,8 @@ namespace sd {
     // Freeing a scheduler may synchronize Vulkan. If submission fails during
     // destruction, the scheduler is already partly freed and must never be retried.
     static bool free_scheduler_once(ggml_backend_sched_t& scheduler) noexcept {
-        auto retiring = scheduler;
-        scheduler     = nullptr;
-        if (!retiring) {
-            return true;
-        }
         try {
-            ggml_backend_sched_free(retiring);
+            retire_scheduler(scheduler, ggml_backend_sched_free);
             return true;
         } catch (const std::exception& error) {
             LOG_ERROR("scheduler cleanup failed: %s", error.what());
@@ -65,7 +61,7 @@ namespace sd {
 
     void ComputeWorkspace::set_extra_backends(const std::vector<ggml_backend_t>& backends) {
         if (extra_backends_ != backends) {
-            GGML_ASSERT(!active_);
+            GGML_ASSERT(!active());
             release();
             extra_backends_ = backends;
         }
@@ -100,10 +96,10 @@ namespace sd {
                                       graph_size, false, false);
     }
 
-    bool ComputeWorkspace::prepare(const Measurement& measurement) {
-        GGML_ASSERT(!active_);
+    AllocStatus ComputeWorkspace::prepare(const Measurement& measurement) {
+        GGML_ASSERT(!active());
         if (measurement.buffers.empty()) {
-            return false;
+            return AllocStatus::AllocFailed;
         }
         GGML_ASSERT(peak_scheduler_bytes_.empty() || peak_scheduler_bytes_.size() == measurement.buffers.size());
         // The reported size includes per-graph scratch, which can shrink while the scheduler is retained.
@@ -113,14 +109,14 @@ namespace sd {
                           ggml_backend_name(measurement.buffers[i].backend),
                           peak_scheduler_bytes_[i] / (1024.0 * 1024.0),
                           measurement.buffers[i].bytes / (1024.0 * 1024.0));
-                return release_scheduler();
+                return release_scheduler() ? AllocStatus::Success : AllocStatus::Failed;
             }
         }
-        return true;
+        return AllocStatus::Success;
     }
 
     bool ComputeWorkspace::release_excess(const Measurement& measurement) {
-        if (active_) {
+        if (active()) {
             return false;
         }
         for (const auto& size : measurement.buffers) {
@@ -128,14 +124,17 @@ namespace sd {
             if (retained > size.bytes) {
                 LOG_DEBUG("releasing workspace to fit the memory budget on %s (retained %.2f MiB, required %.2f MiB)",
                           ggml_backend_name(size.backend), retained / (1024.0 * 1024.0), size.bytes / (1024.0 * 1024.0));
-                return release_scheduler();
+                if (!release_scheduler()) {
+                    throw std::runtime_error("workspace teardown failed while trimming buffers");
+                }
+                return true;
             }
         }
         return false;
     }
 
     AllocStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory) {
-        GGML_ASSERT(!active_);
+        GGML_ASSERT(!active());
         const size_t capacity = static_cast<size_t>(ggml_graph_n_nodes(graph) + ggml_graph_n_leafs(graph)) + 8;
         if (scheduler_ == nullptr || capacity > scheduler_capacity_) {
             if (scheduler_ != nullptr) {
@@ -171,14 +170,13 @@ namespace sd {
         assign_nodes(scheduler_, graph);
         // Scheduler allocation rewrites sources. Split the execution graph only once.
         if (!ggml_backend_sched_alloc_graph(scheduler_, graph)) {
-            release();
-            return backend_alloc_failure(backend_);
+            return release() ? backend_alloc_failure(backend_) : AllocStatus::Failed;
         }
         peak_scheduler_bytes_.resize(measurement.buffers.size());
         for (size_t i = 0; i < measurement.buffers.size(); ++i) {
             peak_scheduler_bytes_[i] = std::max(peak_scheduler_bytes_[i], bytes(measurement.buffers[i].backend));
         }
-        active_ = true;
+        segment_.begin();
         return AllocStatus::Success;
     }
 
@@ -316,6 +314,10 @@ namespace sd {
         std::unique_ptr<MeasurementScheduler> temporary;
         auto& measurement = reuse_scheduler ? measurement_ : temporary;
         if (!measurement || graph_size > measurement->capacity) {
+            if (measurement && !free_scheduler_once(measurement->scheduler)) {
+                measurement.reset();
+                throw std::runtime_error("measurement scheduler teardown failed during growth");
+            }
             measurement.reset();
             measurement            = std::make_unique<MeasurementScheduler>(nullptr, graph_size);
             measurement->scheduler = make_scheduler(graph_size, ensure_host_memory);
@@ -348,6 +350,9 @@ namespace sd {
         for (size_t i = 0; i < extra_backends_.size(); ++i) {
             result.buffers.push_back({extra_backends_[i], sizes[i + 1]});
         }
+        if (temporary && !free_scheduler_once(temporary->scheduler)) {
+            throw std::runtime_error("temporary measurement scheduler teardown failed");
+        }
         if (cache_measurement && !result.buffers.empty()) {
             measurement_cache_.back()  = std::move(measurement_cache_.front());
             measurement_cache_.front() = {std::move(key), result.buffers};
@@ -355,45 +360,44 @@ namespace sd {
         return result;
     }
 
-    void ComputeWorkspace::synchronize() const {
-        if (scheduler_ != nullptr) {
-            ggml_backend_sched_synchronize(scheduler_);
-        } else {
-            ggml_backend_synchronize(backend_);
-        }
-    }
-
-    bool ComputeWorkspace::segment_end() noexcept {
-        if (!active_) {
-            return true;
-        }
-        // Outer cleanup guards must not retry a failed backend submission.
-        active_ = false;
+    bool ComputeWorkspace::synchronize(bool finish) noexcept {
         try {
-            synchronize();
-            return true;
+            return segment_.synchronize([&] {
+                if (scheduler_ != nullptr) {
+                    ggml_backend_sched_synchronize(scheduler_);
+                } else {
+                    ggml_backend_synchronize(backend_);
+                }
+            }, finish);
         } catch (const std::exception& error) {
-            LOG_ERROR("%s workspace synchronization failed during segment cleanup: %s",
-                      ggml_backend_name(backend_), error.what());
+            LOG_ERROR("%s workspace synchronization failed during %s: %s",
+                      ggml_backend_name(backend_), finish ? "segment cleanup" : "execution", error.what());
         } catch (...) {
-            LOG_ERROR("%s workspace synchronization failed during segment cleanup: unknown exception",
-                      ggml_backend_name(backend_));
+            LOG_ERROR("%s workspace synchronization failed during %s: unknown exception",
+                      ggml_backend_name(backend_), finish ? "segment cleanup" : "execution");
         }
         return false;
     }
 
+    bool ComputeWorkspace::segment_end() noexcept {
+        return synchronize(true);
+    }
+
     bool ComputeWorkspace::release() {
-        if (!release_scheduler()) {
+        if (active()) {
             return false;
         }
+        const bool released = release_scheduler();
+        const bool measured = !measurement_ || free_scheduler_once(measurement_->scheduler);
         scheduler_capacity_ = 0;
         measurement_.reset();
         measurement_cache_ = {};
-        return true;
+        segment_.reset();
+        return released && measured;
     }
 
     bool ComputeWorkspace::release_scheduler() {
-        if (active_) {
+        if (active()) {
             return false;
         }
         if (scheduler_ != nullptr) {

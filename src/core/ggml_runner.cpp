@@ -326,6 +326,13 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());
         return std::nullopt;
     }
+    if (cancel_probe && cancel_probe()) {
+        last_compute_status_ = GGML_STATUS_ABORTED;
+        if (auto_runner_end) {
+            runner_end();
+        }
+        return std::nullopt;
+    }
     if (!runner_start()) {
         runner_end();
         return std::nullopt;
@@ -371,6 +378,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         task.no_return                    = no_return;
         task.read_outputs                 = read_outputs;
         task.capacity_failure_recoverable = capacity_failure_recoverable;
+        task.cancel_probe                 = cancel_probe;
         auto result                       = execution_engine_->execute(execution_session_, task);
         last_compute_status_              = result.status;
         device_memory_error_              = std::move(result.device_memory_error);

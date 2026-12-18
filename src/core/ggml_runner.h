@@ -187,6 +187,7 @@ protected:
     float attn_scale                  = 0.f;
     bool conv2d_direct_enabled        = false;
     bool conv3d_direct_enabled        = false;
+    bool (*cancel_probe)() noexcept   = nullptr;
     bool circular_x_enabled           = false;
     bool circular_y_enabled           = false;
 

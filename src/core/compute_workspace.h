@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/alloc_status.h"
+#include "core/workspace_lifetime.h"
 #include "ggml-backend.h"
 
 namespace sd {
@@ -24,7 +25,7 @@ namespace sd {
         ggml_backend_t cpu_backend_     = nullptr;
         ggml_backend_sched_t scheduler_ = nullptr;
         size_t scheduler_capacity_      = 0;
-        bool active_                    = false;
+        WorkspaceSegment segment_;
         std::vector<size_t> peak_scheduler_bytes_;
         struct CachedMeasurement {
             std::vector<uint8_t> key;
@@ -49,7 +50,7 @@ namespace sd {
         ComputeWorkspace& operator=(const ComputeWorkspace&) = delete;
 
         void set_extra_backends(const std::vector<ggml_backend_t>& backends);
-        bool prepare(const Measurement& measurement);
+        AllocStatus prepare(const Measurement& measurement);
         bool release_excess(const Measurement& measurement);
         AllocStatus allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory = {});
         Measurement measure(
@@ -59,10 +60,10 @@ namespace sd {
             bool cache_measurement,
             bool reuse_scheduler,
             const CheckHostMemory& ensure_host_memory);
-        void synchronize() const;
+        bool synchronize(bool finish = false) noexcept;
         bool segment_end() noexcept;
         bool release();
-        bool active() const { return active_; }
+        bool active() const { return segment_.active(); }
         ggml_backend_sched_t scheduler() const { return scheduler_; }
         ggml_backend_t cpu_backend() const { return cpu_backend_; }
         size_t bytes(ggml_backend_t backend) const;

@@ -1503,6 +1503,9 @@ namespace WAN {
             ae.clear_cache();
 
             auto output = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& input_tile, const VAETemporalTile& tile) {
+                if (cancel_probe && cancel_probe()) {
+                    return sd::Tensor<float>();
+                }
                 LOG_VERBOSE("Wan VAE temporal tile %d/%d: latent frames [%lld, %lld)",
                             tile.index + 1,
                             (int)plan.tiles.size(),
