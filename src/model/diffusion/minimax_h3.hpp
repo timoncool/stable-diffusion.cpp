@@ -504,7 +504,9 @@ namespace MiniMaxH3 {
                 q = attention_layout(ctx->ggml_ctx, q);
                 k = attention_layout(ctx->ggml_ctx, k);
             }
+            // RoPE shares token positions, not keys: the outer Q/K index is batch * heads + head.
             const int64_t group_heads = v->ne[1];
+            GGML_ASSERT(q->ne[1] == v->ne[2] && q->ne[2] == group_heads * v->ne[3] && ggml_are_same_shape(q, k));
             const bool sparse         = ctx->attn_type == SDAttentionType::SOL || ctx->attn_type == SDAttentionType::SPARK;
             const auto attn_type      = sparse && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
             auto out                  = ggml_ext_attention_ext(ctx,
@@ -985,12 +987,13 @@ namespace MiniMaxH3 {
                 video_offset += rows->ne[1];
                 video_rows = video_rows == nullptr ? rows : ggml_concat(ctx->ggml_ctx, video_rows, rows, 1);
             }
+            const int64_t batch                            = video->ne[3] / config.video_latent_channels;
             auto target_video_rows                         = DiT::patchify_3d(ctx,
                                                                               video,
                                                                               config.patch_t,
                                                                               config.patch_h,
                                                                               config.patch_w,
-                                                                              1,
+                                                                              batch,
                                                                               true);
             std::pair<int64_t, int64_t> target_video_range = {video_offset, video_offset + target_video_rows->ne[1]};
             video_rows                                     = video_rows == nullptr ? target_video_rows
@@ -1023,6 +1026,10 @@ namespace MiniMaxH3 {
                 audio_embeds       = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"])->forward(ctx, audio_rows);
             }
             context = refine_context(ctx, context);
+            if (batch > 1) {
+                // Share only the refiner. After joint attention, even the text rows depend on the image.
+                context = ggml_repeat_4d(ctx->ggml_ctx, context, context->ne[0], context->ne[1], batch, 1);
+            }
 
             ggml_tensor* h = nullptr;
             auto append    = [&](ggml_tensor* value) {
@@ -1067,6 +1074,7 @@ namespace MiniMaxH3 {
                                         curve_fractions);
             sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
             auto pe = build_rope(ctx, position_ids);
+            GGML_ASSERT(h->ne[1] == pe->ne[3] && h->ne[2] == batch && h->ne[3] == 1);
             for (int64_t i = 0; i < config.num_layers; ++i) {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
@@ -1430,14 +1438,15 @@ namespace MiniMaxH3 {
             GGML_ASSERT(packed.dim() == 4 || packed.dim() == 5);
             GGML_ASSERT(audio_length > 0 || config.audio_latent_channels == 0);
             GGML_ASSERT(!context_tensor.empty());
+            const int64_t batch        = packed.dim() == 5 ? packed.shape()[4] : 1;
             const int64_t spatial      = packed.shape()[0] * packed.shape()[1] * packed.shape()[2];
-            const int64_t video_values = spatial * config.video_latent_channels;
+            const int64_t video_values = spatial * config.video_latent_channels * batch;
             const int64_t audio_values = int64_t(audio_length) * 2 * config.audio_latent_channels;
             GGML_ASSERT(packed.numel() >= video_values + audio_values);
             auto packed_input          = make_input(packed);
             auto video                 = ggml_view_4d(compute_ctx, packed_input,
                                                       packed.shape()[0], packed.shape()[1], packed.shape()[2],
-                                                      config.video_latent_channels,
+                                                      config.video_latent_channels * batch,
                                                       packed.shape()[0] * sizeof(float),
                                                       packed.shape()[0] * packed.shape()[1] * sizeof(float),
                                                       spatial * sizeof(float), 0);
@@ -1588,6 +1597,25 @@ namespace MiniMaxH3 {
             const auto& reference_blocks = extra->reference_blocks == nullptr
                                                ? empty_reference_blocks
                                                : *extra->reference_blocks;
+            const int64_t batch = params.x->dim() == 5 ? params.x->shape()[4] : 1;
+            if (batch > 1) {
+                const auto& shape = params.x->shape();
+                if (config.audio_latent_channels != 0 || extra->audio_length != 0 || shape[2] != 1 ||
+                    shape[3] != config.video_latent_channels || !conditions.empty() || !audio_conditions.empty() ||
+                    !reference_blocks.empty() || (extra->keyframe_indices && !extra->keyframe_indices->empty())) {
+                    LOG_ERROR("MiniMax-H3-Image joint batches require one frame per image and no audio or references");
+                    return {};
+                }
+                // The four modulation rows represent modalities, not images. They broadcast over N.
+                const auto& text = params.context->shape();
+                if (text.size() < 2 || (text[0] != config.text_dim && text[0] != config.hidden_size) ||
+                    text[1] <= 0 || params.context->numel() != text[0] * text[1] ||
+                    (extra->text_token_tags && !extra->text_token_tags->empty() && extra->text_token_tags->numel() != text[1]) ||
+                    params.timesteps->numel() != 1 || !std::isfinite((*params.timesteps)[0]) || !std::isfinite(extra->video_sigma_next)) {
+                    LOG_ERROR("MiniMax-H3-Image joint batches require a shared prompt, timestep and PDD endpoint");
+                    return {};
+                }
+            }
             const sd::Tensor<int32_t> empty_int;
             float sigma_v     = std::clamp((*params.timesteps)[0] / 1000.f, 1e-6f, 1.f);
             float sigma_a     = time_shift_sigma(sigma_v, extra->video_sigma_shift, extra->audio_sigma_shift);
@@ -1628,6 +1656,15 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
+            if (batch > 1) {
+                // The tiled path writes a single stream in place. Keep N separate through attention
+                // in the whole graph, then unfold unpatchify_3d's [W,H,1,C*N] without a copy.
+                auto result = whole_graph();
+                if (!result.empty()) {
+                    result.reshape_(params.x->shape());
+                }
+                return result;
+            }
             if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL &&
                                          attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();
@@ -1667,8 +1704,6 @@ namespace MiniMaxH3 {
                 }
                 std::sort(lengths.begin(), lengths.end());
                 lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
-                // build_graph unpacks one video and one audio stream into a single sequence.
-                constexpr int64_t batch = 1;
                 if (!ggml_ext_supports_tiled_flash_attention(runtime_backend, config.attention_head_dim,
                                                              config.num_attention_heads, tokens, batch, lengths)) {
                     return false;

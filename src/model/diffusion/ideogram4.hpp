@@ -126,12 +126,12 @@ namespace Ideogram4 {
         const int64_t C = x->ne[2];
         const int64_t N = x->ne[3];
 
-        GGML_ASSERT(N == 1);
         GGML_ASSERT(C == config.ae_channels * config.patch_size * config.patch_size);
 
         x = ggml_cont(ctx, x);
-        x = ggml_reshape_4d(ctx, x, W * H, config.patch_size, config.patch_size, config.ae_channels);
-        x = ggml_cont(ctx, ggml_permute(ctx, x, 3, 1, 2, 0));
+        // Keep the two adjacent patch axes together so the batch axis never moves.
+        x = ggml_reshape_4d(ctx, x, W * H, config.patch_size * config.patch_size, config.ae_channels, N);
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 2, 1, 0, 3));
         x = ggml_reshape_3d(ctx, x, C, W * H, N);
         return x;
     }
@@ -145,12 +145,11 @@ namespace Ideogram4 {
         const int64_t C = x->ne[0];
         const int64_t N = x->ne[2];
 
-        GGML_ASSERT(N == 1);
         GGML_ASSERT(C == config.ae_channels * config.patch_size * config.patch_size);
         GGML_ASSERT(x->ne[1] == H * W);
 
-        x = ggml_reshape_4d(ctx, x, config.ae_channels, config.patch_size, config.patch_size, H * W);
-        x = ggml_cont(ctx, ggml_permute(ctx, x, 3, 1, 2, 0));
+        x = ggml_reshape_4d(ctx, x, config.ae_channels, config.patch_size * config.patch_size, H * W, N);
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 2, 1, 0, 3));
         x = ggml_reshape_4d(ctx, x, W, H, C, N);
         return x;
     }
@@ -163,15 +162,14 @@ namespace Ideogram4 {
 
     __STATIC_INLINE__ Rope::Embedding gen_ideogram4_pe(int grid_h,
                                                        int grid_w,
-                                                       int bs,
                                                        int context_len,
                                                        int head_dim,
                                                        int rope_theta,
                                                        const std::vector<int>& mrope_section,
                                                        const std::vector<std::pair<int, int>>& reference_grids) {
-        GGML_ASSERT(bs == 1);
+        // All lanes have the same grid. RoPE broadcasts one table across heads and lanes.
         Rope::Embedding result;
-        result.batch_size = bs;
+        result.batch_size = 1;
         result.positions.append_tokens(context_len);
         auto& ids = result.ids;
 
@@ -200,7 +198,7 @@ namespace Ideogram4 {
         }
 
         result.values = Rope::embed_interleaved_mrope(ids,
-                                                      bs,
+                                                      result.batch_size,
                                                       static_cast<float>(rope_theta),
                                                       head_dim,
                                                       mrope_section,
@@ -264,6 +262,7 @@ namespace Ideogram4 {
             q = norm_q->forward(ctx, q);
             k = norm_k->forward(ctx, k);
 
+            GGML_ASSERT(pe->ne[3] == q->ne[2] && v->ne[3] == x->ne[2]);
             x = Rope::attention(ctx, q, k, v, pe, mask, 1.f / 128.f, false);
             x = out_proj->forward(ctx, x);
             return x;
@@ -359,6 +358,10 @@ namespace Ideogram4 {
                 auto graph = ctx->ggml_ctx;
                 auto index = ggml_arange(graph, 0, static_cast<float>(dim / 2), 1.f);
                 auto freq  = ggml_exp(graph, ggml_scale(graph, index, -std::log(10000.f) / (dim / 2 - 1)));
+                if (x->ne[0] > 1) {
+                    freq = ggml_ext_repeat_4d(ctx, freq, dim / 2, x->ne[0], 1, 1);
+                    x    = ggml_reshape_2d(graph, x, 1, x->ne[0]);
+                }
                 auto phase = ggml_mul(graph, freq, ggml_scale(graph, x, 10000.f));
                 x          = ggml_concat(graph, ggml_sin(graph, phase), ggml_cos(graph, phase), 0);
             } else {
@@ -428,7 +431,6 @@ namespace Ideogram4 {
             int64_t W = x->ne[0];
             int64_t H = x->ne[1];
             int64_t N = x->ne[3];
-            GGML_ASSERT(N == 1);
 
             auto input_proj            = std::dynamic_pointer_cast<Linear>(blocks["input_proj"]);
             auto llm_cond_norm         = std::dynamic_pointer_cast<RMSNorm>(blocks["llm_cond_norm"]);
@@ -448,6 +450,9 @@ namespace Ideogram4 {
                 }
                 context = interleave_hidden_state_layers(ctx->ggml_ctx, context);
                 h       = llm_cond_proj->forward(ctx, llm_cond_norm->forward(ctx, context));
+                if (h->ne[2] == 1 && N > 1) {
+                    h = ggml_ext_repeat_4d(ctx, h, h->ne[0], h->ne[1], N, 1);
+                }
             }
 
             if (!references.empty()) {
@@ -548,7 +553,10 @@ namespace Ideogram4 {
             ggml_cgraph* gf        = new_graph_custom(IDEOGRAM4_GRAPH_SIZE);
             ggml_tensor* x         = make_input(x_tensor);
             ggml_tensor* timesteps = make_input(timesteps_tensor);
-            GGML_ASSERT(x->ne[3] == 1);
+            // A shared timestep broadcasts as [D,1,1] in AdaLN; per-lane steps become [D,1,N].
+            if (timesteps->ne[0] != ggml_nelements(timesteps)) {
+                timesteps = ggml_reshape_1d(compute_ctx, timesteps, ggml_nelements(timesteps));
+            }
             Ideogram4Transformer& active_model = use_uncond_model ? uncond_model : model;
 
             ggml_tensor* context = nullptr;
@@ -581,7 +589,7 @@ namespace Ideogram4 {
 
             auto runner_ctx = get_context();
             sd::PECacheKey pe_key("ideogram4.pe");
-            pe_key.add(grid_h).add(grid_w).add(x->ne[3]).add(context_len).add(head_dim).add(pos_len).add(config.rope_theta);
+            pe_key.add(grid_h).add(grid_w).add(context_len).add(head_dim).add(pos_len).add(config.rope_theta);
             pe_key.add(config.mrope_section).add(circular_x_enabled).add(circular_y_enabled);
             for (const auto& [height, width] : reference_grids) {
                 pe_key.add(height).add(width);
@@ -589,7 +597,6 @@ namespace Ideogram4 {
             auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                 auto pe_vec = finish_rope_pe(gen_ideogram4_pe(static_cast<int>(grid_h),
                                                               static_cast<int>(grid_w),
-                                                              static_cast<int>(x->ne[3]),
                                                               static_cast<int>(context_len),
                                                               static_cast<int>(head_dim),
                                                               static_cast<int>(config.rope_theta),
@@ -598,16 +605,17 @@ namespace Ideogram4 {
                 return sd::Tensor<float>({2, 2, head_dim / 2, pos_len}, std::move(pe_vec));
             }));
 
+            // Embed a single [tokens,1] row; ggml_add broadcasts [D,tokens,1] across N.
             image_indicator_vec.assign(static_cast<size_t>(pos_len), 1);
             std::fill_n(image_indicator_vec.begin(), cond_len, 0);
-            auto indicator = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_I32, pos_len, x->ne[3]);
+            auto indicator = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_I32, pos_len, 1);
             set_backend_tensor_data(indicator, image_indicator_vec.data());
 
             ggml_tensor* ref_indicator = nullptr;
             if (config.has_reference_projection) {
                 reference_indicator_vec.assign(static_cast<size_t>(pos_len), 0);
                 std::fill_n(reference_indicator_vec.begin() + context_len, ref_len, 1);
-                ref_indicator = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_I32, pos_len, x->ne[3]);
+                ref_indicator = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_I32, pos_len, 1);
                 set_backend_tensor_data(ref_indicator, reference_indicator_vec.data());
             }
 
@@ -622,6 +630,27 @@ namespace Ideogram4 {
                                   const sd::Tensor<float>& context,
                                   const std::vector<sd::Tensor<float>>* references,
                                   bool use_uncond_model = false) {
+            if (x.empty() || x.dim() < 3 || x.dim() > 4 || x.shape()[2] != config.in_channels) {
+                LOG_ERROR("Ideogram 4 expects latents with 128 channels");
+                return {};
+            }
+            const int64_t batch = x.dim() == 4 ? x.shape()[3] : 1;
+            if (batch > 1 && references && !references->empty()) {
+                LOG_ERROR("Ideogram 4 does not support references in a joint batch");
+                return {};
+            }
+            if (!context.empty()) {
+                const int64_t text_batch = context.dim() >= 3 ? context.shape()[2] : 1;
+                if (context.dim() < 2 || context.dim() > 4 || context.shape()[0] != config.llm_features_dim ||
+                    (context.dim() == 4 && context.shape()[3] != 1) || (text_batch != 1 && text_batch != batch)) {
+                    LOG_ERROR("Ideogram 4 expects matching or shared text embeddings");
+                    return {};
+                }
+            }
+            if (timesteps.dim() > 4 || (timesteps.numel() != 1 && timesteps.numel() != batch)) {
+                LOG_ERROR("Ideogram 4 expects one timestep or one per batch item");
+                return {};
+            }
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(x, timesteps, context, references, use_uncond_model);
             };

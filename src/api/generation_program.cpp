@@ -332,11 +332,15 @@ namespace sd::api {
         request.flags["image_batch"] = !video && image.batch_size > 1;
         if (!video && image.batch_size > 1) {
             const auto version = definition.version;
-            if ((version != VERSION_QWEN_IMAGE_2_1 && version != VERSION_FLUX3) ||
-                fields.at("entry") != "image" || image.init_image.data || image.control_image.data ||
+            const bool h3 = version == VERSION_MINIMAX_H3_IMAGE && fields.at("entry") == "image_h3";
+            if ((!h3 && (!sd_version_has_image_batch_4d(version) || fields.at("entry") != "image")) ||
+                request.flags.at("references").get<bool>() || request.flags.at("has_mask").get<bool>() ||
+                image.init_image.data || image.control_image.data ||
                 request.flags.at("hires").get<bool>() || use_apg ||
                 (method != EULER_SAMPLE_METHOD && method != DPMPP2M_SAMPLE_METHOD))
-                throw dgl::Error(SD_STATUS_UNSUPPORTED, "batch_size > 1 requires Qwen Image 2.1 or FLUX.3 text-to-image with Euler or DPM++ 2M, without hires, control or APG");
+                throw dgl::Error(SD_STATUS_UNSUPPORTED, "batch_size > 1 requires Qwen Image 2.1, FLUX.3, Krea2, Ideogram 4/4.6 or MiniMax H3 text-to-image with Euler or DPM++ 2M, without hires, control or APG");
+            if (h3)
+                fields["entry"] = "image_h3_batch";
             values["batch_size"] = image.batch_size;
             std::string noise;
             for (int i = 0; i < image.batch_size; ++i) {

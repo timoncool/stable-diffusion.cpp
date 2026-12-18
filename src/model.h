@@ -154,6 +154,11 @@ static inline bool sd_version_is_flux(SDVersion version) {
     return false;
 }
 
+static inline bool sd_version_has_image_batch_4d(SDVersion version) {
+    return version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FLUX3 ||
+           version == VERSION_KREA2 || version == VERSION_IDEOGRAM4 || version == VERSION_IDEOGRAM4_6;
+}
+
 static inline bool sd_version_is_flux3(SDVersion version) {
     return version == VERSION_FLUX3;
 }

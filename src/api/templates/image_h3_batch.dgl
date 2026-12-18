@@ -1,0 +1,47 @@
+# version: 0.0.0
+
+var {
+{{variables}}
+}
+
+{% include "image_helpers" %}
+
+fn decode_sample(index, args) {
+    item = args.latent[:, :, :, :, index:index + 1]
+    return vae_decode(args.vae, dit_to_vae_latents(args.vae, item){{vae_run_options}})
+}
+
+fn main({{inputs}}) {
+    base_model = {{model_loader}}(model_path{{model_options}})
+    base_text = load_text_encoder(text_path{{text_options}})
+    vae = {{vae_loader}}(vae_path{{vae_options}})
+{{loras}}
+    model = {{patched_model}}
+    text = {{patched_text}}
+    image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    noise = tensor::unsqueeze(tensor::concat([{{batch_noise}}], axis = 3), axis = 2)
+    base = tensor::zeros_like(noise)
+    positive = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
+{% if flags.encode_negative %}
+    negative = encode_prompt(text, {{negative_prompt_input}}, width = width, height = height{{negative_prompt_options}})
+{% else %}
+    negative = positive
+{% endif %}
+    pos = predictor(model, {{positive_condition}}{{predictor_options}})
+    neg = predictor({{negative_model}}, {{negative_condition}}{{negative_predictor_options}})
+    guided = {{guidance_function}}(pos, neg, scale = cfg_scale{{guidance_options}})
+{% if flags.custom_sigmas %}
+    sigmas = tensor::vector(custom_sigmas, dtype = "f32")
+{% else %}
+    sigmas = make_sigmas({{schedule_predictor}}, latent = base, steps = steps, scheduler = scheduler{{schedule_options}})
+{% endif %}
+{% if flags.shared_rng %}
+    sampler_rng = make_rng(rng_type, seed = seed)
+{% else %}
+    sampler_rng = make_rng(sampler_rng_type, seed = seed)
+{% endif %}
+    start = add_noise(guided, base, noise, sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta{{sample_options}})
+    image = map(tensor::to_list(tensor::arange(0, batch_size)), process = decode_sample, args = {vae = vae, latent = latent})
+    return {image = image, latent = latent}
+}

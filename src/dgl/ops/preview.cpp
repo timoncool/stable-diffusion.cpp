@@ -19,10 +19,12 @@
 namespace sd::dgl::ops {
     static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, RunEvents& events, bool is_noisy) {
         // A single sampling event carries the ordered previews of all image samples.
-        if ((version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FLUX3) && latents.dim() == 4 && latents.shape()[3] > 1) {
-            for (int64_t i = 0; i < latents.shape()[3]; ++i) {
+        const bool h3 = version == VERSION_MINIMAX_H3_IMAGE && latents.dim() == 5 && latents.shape()[2] == 1;
+        const int axis = h3 ? 4 : 3;
+        if ((h3 || (sd_version_has_image_batch_4d(version) && latents.dim() == 4)) && latents.shape()[axis] > 1) {
+            for (int64_t i = 0; i < latents.shape()[axis]; ++i) {
                 events.check_cancelled();
-                preview_image(step, sd::ops::slice(latents, 3, i, i + 1), version, preview_mode, decoder, events, is_noisy);
+                preview_image(step, sd::ops::slice(latents, axis, i, i + 1), version, preview_mode, decoder, events, is_noisy);
             }
             return;
         }

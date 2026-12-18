@@ -342,6 +342,11 @@ namespace Krea2 {
             if (ctx->weight_adapter) {
                 lin = ctx->weight_adapter->patch_weight(ctx, lin, prefix + "lin");
             }
+            // ggml_add broadcasts its second operand only. Keep shared steps cheap;
+            // for individual steps add [D,1,N] to a [D,2,N] scale/shift table.
+            if (vec->ne[2] > 1) {
+                lin = ggml_repeat_4d(ctx->ggml_ctx, lin, dim, 2, vec->ne[2], 1);
+            }
             auto out = ggml_add(ctx->ggml_ctx, lin, vec);
             return ggml_ext_chunk(ctx, out, 2, 1);
         }
@@ -634,7 +639,7 @@ namespace Krea2 {
             int64_t W = x->ne[0];
             int64_t H = x->ne[1];
             int64_t N = x->ne[3];
-            GGML_ASSERT(N == 1);
+            GGML_ASSERT(N == 1 || ref_latents.empty());
 
             auto first     = std::dynamic_pointer_cast<Linear>(blocks["first"]);
             auto tmlp      = std::dynamic_pointer_cast<KreaTimeMLP>(blocks["tmlp"]);
@@ -654,6 +659,7 @@ namespace Krea2 {
             int64_t ref_len = img->ne[1] - img_len;
             img             = first->forward(ctx, img);
 
+            // [D,1,1] broadcasts across all samples; [D,1,N] modulates each separately.
             auto t    = ggml_ext_timestep_embedding(ctx, timestep, static_cast<int>(config.timestep_dim), 10000, 1000.f);
             t         = tmlp->forward(ctx, t);
             t         = ggml_reshape_3d(ctx->ggml_ctx, t, t->ne[0], 1, t->ne[1]);
@@ -669,12 +675,18 @@ namespace Krea2 {
                 tvec_0          = tproj->forward(ctx, t_0);
             }
 
-            auto txt        = txtfusion->forward(ctx, context);
-            txt             = txtmlp->forward(ctx, txt);
+            auto txt = txtfusion->forward(ctx, context);
+            txt      = txtmlp->forward(ctx, txt);
+            // Fuse a shared prompt just once. Keep N outside the sequence so each
+            // sample attends only to its own T text tokens and I image patches.
+            if (N > 1 && txt->ne[2] == 1) {
+                txt = ggml_repeat_4d(ctx->ggml_ctx, txt, txt->ne[0], txt->ne[1], N, 1);
+            }
             int64_t txt_len = txt->ne[1];
 
             auto hidden_states = ggml_concat(ctx->ggml_ctx, txt, img, 1);
-            int64_t ref_start  = hidden_states->ne[1] - ref_len;
+            GGML_ASSERT(hidden_states->ne[2] == N && pe->ne[3] == hidden_states->ne[1]);
+            int64_t ref_start = hidden_states->ne[1] - ref_len;
             for (int i = 0; i < config.layers; ++i) {
                 auto block    = std::dynamic_pointer_cast<KreaSingleStreamBlock>(blocks["blocks." + std::to_string(i)]);
                 hidden_states = block->forward(ctx, hidden_states, tvec, pe, tvec_0, ref_start);
@@ -691,12 +703,13 @@ namespace Krea2 {
     __STATIC_INLINE__ Rope::Embedding gen_krea2_pe(int h,
                                                    int w,
                                                    int patch_size,
-                                                   int bs,
                                                    int context_len,
                                                    float theta,
                                                    const std::vector<int>& axes_dim,
                                                    const std::vector<ggml_tensor*>& ref_latents,
                                                    Rope::RefIndexMode ref_index_mode) {
+        // RoPE broadcasts one [2,2,rot_dim/2,L] table over heads and samples.
+        constexpr int bs = 1;
         Rope::Embedding result;
         result.batch_size = bs;
         result.positions.append_tokens(context_len);
@@ -744,7 +757,9 @@ namespace Krea2 {
             ggml_cgraph* gf        = new_graph_custom(KREA2_GRAPH_SIZE);
             ggml_tensor* x         = make_input(x_tensor);
             ggml_tensor* timesteps = make_input(timesteps_tensor);
-            GGML_ASSERT(x->ne[3] == 1);
+            if (timesteps->ne[0] != ggml_nelements(timesteps)) {
+                timesteps = ggml_reshape_1d(compute_ctx, timesteps, ggml_nelements(timesteps));
+            }
             GGML_ASSERT(!context_tensor.empty());
             ggml_tensor* context = make_input(context_tensor);
 
@@ -762,7 +777,6 @@ namespace Krea2 {
                 auto pe_vec = finish_rope_pe(gen_krea2_pe(static_cast<int>(x->ne[1]),
                                                           static_cast<int>(x->ne[0]),
                                                           config.patch_size,
-                                                          static_cast<int>(x->ne[3]),
                                                           static_cast<int>(context->ne[1]),
                                                           config.theta,
                                                           config.axes_dim,
@@ -785,6 +799,23 @@ namespace Krea2 {
                                   const std::vector<sd::Tensor<float>>& ref_latents = {},
                                   Rope::RefIndexMode ref_index_mode                 = Rope::RefIndexMode::FIXED,
                                   bool force_ref_timestep_zero                      = false) {
+            if (x.empty() || x.dim() < 3 || x.dim() > 4 || x.shape()[2] != config.in_channels) {
+                LOG_ERROR("Krea2 expects latents matching the model's input channels");
+                return {};
+            }
+            const int64_t batch      = x.dim() == 4 ? x.shape()[3] : 1;
+            const int64_t text_batch = context.dim() >= 3 ? context.shape()[2] : 1;
+            if (batch > 1 && !ref_latents.empty()) {
+                LOG_ERROR("Krea2 does not support references in a joint batch");
+                return {};
+            }
+            if (context.empty() || context.dim() < 2 || context.dim() > 4 ||
+                context.shape()[0] != config.text_dim * config.text_layers ||
+                (context.dim() == 4 && context.shape()[3] != 1) || (text_batch != 1 && text_batch != batch) ||
+                (timesteps.numel() != 1 && timesteps.numel() != batch)) {
+                LOG_ERROR("Krea2 expects shared or batch-matched prompt embeddings and timesteps");
+                return {};
+            }
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(x, timesteps, context, ref_latents, ref_index_mode, force_ref_timestep_zero);
             };

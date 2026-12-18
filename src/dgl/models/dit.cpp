@@ -316,7 +316,8 @@ namespace sd::dgl::models {
         const auto down_factor  = get_diffusion_model_down_factor();
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
-        const bool image_batch  = shape.size() == 4 && (version() == VERSION_QWEN_IMAGE_2_1 || version() == VERSION_FLUX3);
+        const bool image_batch  = (shape.size() == 4 && sd_version_has_image_batch_4d(version())) ||
+                                  (shape.size() == 5 && shape[2] == 1 && version() == VERSION_MINIMAX_H3_IMAGE);
         if ((shape.size() != 4 && shape.size() != 5) ||
             (packed ? shape[channel_axis] < get_latent_channel() : shape[channel_axis] != get_latent_channel()) ||
             (!unet_batch && !image_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor) {

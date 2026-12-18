@@ -249,8 +249,12 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
             ggml_prec_set_acc(result, GGML_PREC_F32);
         return result;
     };
-    if (x->ne[2] * x->ne[3] > 1024) {
-        // workaround: avoid ggml cuda error
+    // Shared quantized weights: one GEMM over contiguous token rows, then restore the
+    // sample axis before attention. Do not fold per-sample weights or strided views.
+    const bool shared_rows = x->ne[2] > 1 && x->ne[3] == 1 && ggml_is_quantized(w->type) &&
+                             w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(x) &&
+                             sd_backend_is(runner_ctx->backend, "CUDA");
+    if (shared_rows || x->ne[2] * x->ne[3] > 1024) {
         int64_t ne2 = x->ne[2];
         int64_t ne3 = x->ne[3];
         x           = ggml_reshape_2d(ctx, x, x->ne[0], x->ne[1] * x->ne[2] * x->ne[3]);
