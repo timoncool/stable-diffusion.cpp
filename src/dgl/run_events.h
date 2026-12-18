@@ -84,6 +84,7 @@ namespace sd::dgl {
         RunEventsScope& operator=(const RunEventsScope&) = delete;
     };
 
+    bool run_cancelled() noexcept;
     void check_run_cancelled();
     void report_run_progress(const char* stage);
     void report_run_frames(const char* stage, int completed, int total);

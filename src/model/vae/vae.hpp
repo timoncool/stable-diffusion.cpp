@@ -20,6 +20,7 @@ enum class VAEPosterior { ModelDefault,
 
 struct VAE : public GGMLRunner {
 protected:
+    bool (*cancel_probe)() noexcept = nullptr;
     SDVersion version;
     std::string weight_prefix;
     bool scale_input                                      = true;
@@ -138,6 +139,10 @@ protected:
                                     const char* error_message,
                                     bool silent = false) {
         auto on_processing = [&](const sd::Tensor<float>& input_tile) {
+            // Return through normal axis restoration and runner cleanup before DGL throws.
+            if (cancel_probe && cancel_probe()) {
+                return sd::Tensor<float>();
+            }
             auto output_tile = compute_with_temporal_tiling(
                 n_threads,
                 input_tile,
@@ -174,6 +179,8 @@ protected:
     }
 
 public:
+    void set_cancel_probe(bool (*probe)() noexcept) { cancel_probe = probe; }
+
     VAE(SDVersion version,
         ggml_backend_t backend,
         const std::string& weight_prefix                    = "",
@@ -287,7 +294,7 @@ public:
                                                       VAETemporalDirection::ENCODE,
                                                       tiling_params);
             }
-            if (!output.empty()) {
+            if (!output.empty() || (cancel_probe && cancel_probe())) {
                 break;
             }
             // Retry with smaller tiles on allocation failure, as decode does. Call
@@ -324,6 +331,9 @@ public:
             runner_end();
         }
 
+        if (cancel_probe && cancel_probe()) {
+            return {};
+        }
         if (output.empty()) {
             LOG_ERROR("vae encode compute failed");
             return {};
@@ -392,6 +402,9 @@ public:
             runner_end();
         }
 
+        if (cancel_probe && cancel_probe()) {
+            return {};
+        }
         if (output.empty()) {
             LOG_ERROR("vae decode compute failed");
             return {};

@@ -68,6 +68,7 @@ namespace sd::dgl::models {
                                            : component_builders::build_vae_runner(ctx, model_weights->loader());
         if (!first_stage_model)
             return false;
+        first_stage_model->set_cancel_probe(run_cancelled);
         runtime_.configure_runner(*first_stage_model, true);
         return runtime_.register_runner_params(runtime_.component, first_stage_model);
     }
@@ -154,7 +155,9 @@ namespace sd::dgl::models {
             }
         }
         first_stage_model->clear_device_memory_error();
+        check_run_cancelled();
         auto latents = first_stage_model->encode(n_threads, *input, vae_tiling_params, circular_x, circular_y);
+        check_run_cancelled();
         if (latents.empty()) {
             const auto& error = first_stage_model->device_memory_error();
             if (!error.empty()) {
@@ -194,7 +197,9 @@ namespace sd::dgl::models {
                                                    latents.shape()[0], latents.shape()[1])) {
                 break;
             }
+            check_run_cancelled();
             auto decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y);
+            check_run_cancelled();
             if (sd_version_is_minimax_h3_image(version()) && !decoded.empty() && decoded.dim() == 5) {
                 decoded = decoded.squeeze(2);
             }

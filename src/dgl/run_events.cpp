@@ -142,6 +142,10 @@ namespace sd::dgl {
         active_events = previous_;
     }
 
+    bool run_cancelled() noexcept {
+        return active_events && active_events->cancelled();
+    }
+
     void check_run_cancelled() {
         if (active_events)
             active_events->check_cancelled();
