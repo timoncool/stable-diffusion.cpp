@@ -441,7 +441,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `auto_fit` | `bool` | context |
 | `backend` | `string` | context, upscaler |
 | `batch_count` | `int` | image, sequential passes |
-| `batch_size` | `int` | images per diffusion pass (1–8, default 1); Qwen Image 2.1 and FLUX.3 text-to-image with Euler or DPM++ 2M, no hires/control/APG |
+| `batch_size` | `int` | images per diffusion pass (positive, default 1; memory depends on resolution and model); Qwen Image 2.1 and FLUX.3 text-to-image with Euler or DPM++ 2M, no hires/control/APG |
 | `batch_seeds` | `string` | optional comma-separated nonnegative signed 64-bit seeds in result order, exactly batch_count × batch_size; otherwise increment from seed |
 | `batched_cfg` | `bool` | context |
 | `cache.bn_compute_blocks` | `int` | image, video |

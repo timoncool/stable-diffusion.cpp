@@ -367,7 +367,7 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
     ParamGroup vid(specs, Video, [](sd::OptConfig& config) { return std::tie(config.video); });
 
     img.integer("batch_count", &sd::ImageConfig::batch_count, 1, INT32_MAX);
-    img.integer("batch_size", &sd::ImageConfig::batch_size, 1, 8);
+    img.integer("batch_size", &sd::ImageConfig::batch_size, 1, INT32_MAX);
     img.string("batch_seeds", &sd::ImageConfig::batch_seeds);
     img.image("control_image", &sd::ImageConfig::control_image);
     img.number("control_strength", &sd::ImageConfig::control_strength, 0, std::numeric_limits<float>::max());
