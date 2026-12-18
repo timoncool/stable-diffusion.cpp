@@ -316,9 +316,10 @@ namespace sd::dgl::models {
         const auto down_factor  = get_diffusion_model_down_factor();
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
+        const bool image_batch  = shape.size() == 4 && (version() == VERSION_QWEN_IMAGE_2_1 || version() == VERSION_FLUX3);
         if ((shape.size() != 4 && shape.size() != 5) ||
             (packed ? shape[channel_axis] < get_latent_channel() : shape[channel_axis] != get_latent_channel()) ||
-            (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor) {
+            (!unet_batch && !image_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor) {
             throw std::runtime_error("latent shape does not match the diffusion model");
         }
         if (!condition.c_concat.empty()) {
@@ -348,12 +349,7 @@ namespace sd::dgl::models {
                                              ? std::vector<float>{step.semantic_sigma * TIMESTEPS, base_times.front()}
                                          : separate_audio_time ? process_ltxav_video_timesteps(base_times, step.base, step.mask)
                                                                : process_timesteps(base_times, step.base, step.mask);
-        if (unet_batch && shape.back() > 1 && times.size() == 1) {
-            if (!supports_batched_cfg())
-                throw std::runtime_error("backend does not support batched UNet normalization");
-            times.resize(shape.back(), times.front());
-        }
-        auto input = x * scaling[2];
+        auto input                     = x * scaling[2];
         if (step.mask_input)
             step.blend_mask(input);
         sd::Tensor<float> cached;

@@ -197,6 +197,12 @@ namespace Qwen {
                 ctx->expand_graph(q);
                 auto persist = [&](ggml_tensor* tensor, int axis, const char* name) {
                     auto part = ggml_ext_slice(ctx, tensor, axis, 0, cache.prefix_length);
+                    // Causal text prefixes are identical. K folds N into the head axis,
+                    // while V retains N as the last dimension. Cache only the first copy.
+                    if (x->ne[2] > 1) {
+                        part = axis == 1 ? ggml_ext_slice(ctx, part, 2, 0, heads)
+                                         : ggml_ext_slice(ctx, part, 3, 0, 1);
+                    }
                     // Pack the contiguous data into wider rows so quantization blocks
                     // can exceed head_dim without padding or changing element order.
                     part      = ggml_reshape_2d(ctx->ggml_ctx, part, x->ne[0], cache.prefix_length);
@@ -228,8 +234,12 @@ namespace Qwen {
                 if (prefix_v->type != v->type) {
                     prefix_v = ggml_cast(ctx->ggml_ctx, prefix_v, v->type);
                 }
-                prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, k->ne[3]);
-                prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
+                prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, 1);
+                prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, 1);
+                if (v->ne[3] > 1) {
+                    prefix_k = ggml_repeat_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads * v->ne[3], 1);
+                    prefix_v = ggml_repeat_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
+                }
                 k        = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
                 v        = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
                 result   = attend(q, k, v, nullptr);
@@ -334,6 +344,10 @@ namespace Qwen {
                 joint = img_in->forward(ctx, DiT::patchify(ctx, x, 1, 1));
             } else {
                 auto text = std::dynamic_pointer_cast<QwenImage21TextProjection>(blocks["txt_in"])->forward(ctx, context);
+                // Project the shared prompt once; keep independent image sequences along N.
+                if (x->ne[3] > 1) {
+                    text = ggml_repeat_4d(ctx->ggml_ctx, text, text->ne[0], text->ne[1], x->ne[3], 1);
+                }
                 for (const auto& segment : layout.segments) {
                     ggml_tensor* h;
                     if (segment.image_index < 0) {
@@ -455,12 +469,17 @@ namespace Qwen {
             const auto& context = tensor_or_empty(inputs.context);
             if (x.empty() || context.empty() || context.dim() < 2 || context.shape()[0] != config.context_dim ||
                 tensor_or_empty(inputs.timesteps).numel() != 1 ||
-                x.dim() != 4 || x.shape()[3] != 1 || x.shape()[2] != config.in_channels) {
-                LOG_ERROR("Qwen Image 2.1 requires an image latent and text conditioning with batch size 1");
+                x.dim() != 4 || x.shape()[3] < 1 || x.shape()[2] != config.in_channels ||
+                context.numel() != context.shape()[0] * context.shape()[1]) {
+                LOG_ERROR("Qwen Image 2.1 requires image latents and one shared prompt and timestep");
                 return {};
             }
             static const std::vector<sd::Tensor<float>> empty_refs;
             const auto& refs = inputs.ref_latents ? *inputs.ref_latents : empty_refs;
+            if (x.shape()[3] > 1 && !refs.empty()) {
+                LOG_ERROR("Qwen Image 2.1: batched references are unsupported");
+                return {};
+            }
             std::vector<std::pair<int64_t, int64_t>> shapes;
             for (const auto& ref : refs) {
                 if (ref.dim() != 4 || ref.shape()[2] != config.in_channels || ref.shape()[3] != 1) {

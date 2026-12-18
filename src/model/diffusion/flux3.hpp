@@ -60,7 +60,9 @@ namespace Flux3 {
     };
 
     static ggml_tensor* token_slice(ggml_context* ctx, ggml_tensor* x, int64_t start, int64_t length) {
-        return ggml_view_3d(ctx, x, x->ne[0], length, x->ne[2], x->nb[1], x->nb[2], start * x->nb[1]);
+        auto slice = ggml_view_3d(ctx, x, x->ne[0], length, x->ne[2], x->nb[1], x->nb[2], start * x->nb[1]);
+        // A partial stream has gaps between batch rows. Norm expects packed rows.
+        return ggml_is_contiguous(slice) ? slice : ggml_cont(ctx, slice);
     }
 
     struct Block : public GGMLBlock {
@@ -199,6 +201,11 @@ namespace Flux3 {
                         sd::ggml_graph_cut::mark_graph_cut(h, "flux3." + base + std::to_string(i), "h");
                     }
                 }
+                // The prompt is shared until the first joint block. Keep distinct samples
+                // on the batch axis, never in the sequence that attention sees.
+                if (mode == "txt" && h->ne[2] == 1 && image->ne[3] > 1) {
+                    h = ggml_repeat_4d(gc, h, h->ne[0], h->ne[1], image->ne[3], 1);
+                }
                 joint = joint ? ggml_concat(gc, joint, h, 1) : h;
                 sd::ggml_graph_cut::mark_graph_cut(joint, "flux3." + base + "joint", "joint");
                 offset += lengths.back();
@@ -237,13 +244,24 @@ namespace Flux3 {
             }
             const auto* extra = diffusion_extra_as<Flux3DiffusionExtra>(params);
             GGML_ASSERT(params.x && params.context && params.timesteps);
-            GGML_ASSERT(!config.flow_map || extra->target_timestep);
+            const int64_t batch      = params.x->dim() >= 4 ? params.x->shape()[3] : 1;
+            const int64_t text_batch = params.context->dim() >= 3 ? params.context->shape()[2] : 1;
+            if ((text_batch != 1 && text_batch != batch) ||
+                (batch > 1 && params.ref_latents && !params.ref_latents->empty())) {
+                LOG_ERROR("FLUX.3 expects matching or shared prompt embeddings and no references in a joint batch");
+                return {};
+            }
+            // All samples follow one schedule. Modulation broadcasts the singleton vectors.
+            if (params.timesteps->numel() != 1 ||
+                (config.flow_map && (!extra->target_timestep || extra->target_timestep->numel() != 1))) {
+                LOG_ERROR("FLUX.3 expects a shared timestep and a shared flow-map target");
+                return {};
+            }
             auto get_graph = [&]() {
                 auto gf         = new_graph_custom(FLUX_GRAPH_SIZE);
                 auto runner_ctx = get_context(gf);
                 auto x          = make_input(*params.x);
                 auto text       = make_input(*params.context);
-                GGML_ASSERT(x->ne[3] == 1 && text->ne[2] == 1);
                 std::vector<ggml_tensor*> refs;
                 ggml_tensor* references = nullptr;
                 if (params.ref_latents) {

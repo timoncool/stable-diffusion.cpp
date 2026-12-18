@@ -332,11 +332,11 @@ namespace sd::api {
         request.flags["image_batch"] = !video && image.batch_size > 1;
         if (!video && image.batch_size > 1) {
             const auto version = definition.version;
-            if ((version != VERSION_SD1 && version != VERSION_SD2 && version != VERSION_SDXL) ||
+            if ((version != VERSION_QWEN_IMAGE_2_1 && version != VERSION_FLUX3) ||
                 fields.at("entry") != "image" || image.init_image.data || image.control_image.data ||
                 request.flags.at("hires").get<bool>() || use_apg ||
                 (method != EULER_SAMPLE_METHOD && method != DPMPP2M_SAMPLE_METHOD))
-                throw dgl::Error(SD_STATUS_UNSUPPORTED, "batch_size > 1 requires SD1/SD2/SDXL text-to-image with Euler or DPM++ 2M, without hires, control or APG");
+                throw dgl::Error(SD_STATUS_UNSUPPORTED, "batch_size > 1 requires Qwen Image 2.1 or FLUX.3 text-to-image with Euler or DPM++ 2M, without hires, control or APG");
             values["batch_size"] = image.batch_size;
             std::string noise;
             for (int i = 0; i < image.batch_size; ++i) {

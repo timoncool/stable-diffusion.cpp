@@ -18,8 +18,8 @@
 
 namespace sd::dgl::ops {
     static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, RunEvents& events, bool is_noisy) {
-        // A single sampling event carries the ordered previews of all UNet samples.
-        if (sd_version_is_unet(version) && latents.dim() == 4 && latents.shape()[3] > 1) {
+        // A single sampling event carries the ordered previews of all image samples.
+        if ((version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FLUX3) && latents.dim() == 4 && latents.shape()[3] > 1) {
             for (int64_t i = 0; i < latents.shape()[3]; ++i) {
                 events.check_cancelled();
                 preview_image(step, sd::ops::slice(latents, 3, i, i + 1), version, preview_mode, decoder, events, is_noisy);
