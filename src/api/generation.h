@@ -67,7 +67,7 @@ namespace sd::api {
         dgl::Value execute_program(const GenerationProgram& program, const dgl::Graph* compiled = nullptr);
     };
 
-    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed);
+    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const int64_t* batch_seeds = nullptr);
     GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed);
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** result);
     sd_status_t generate_video(GenerationContext& context, const sd_vid_gen_opt_t* options, sd_result_t** result);

@@ -211,7 +211,7 @@ namespace sd::api {
                  {"vae_options", arguments(vae_options)}}};
     }
 
-    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
+    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video, const int64_t* batch_seeds = nullptr) {
         auto& model            = context.model;
         const auto& definition = model.definition(context);
         const auto& settings   = model.config.context;
@@ -329,14 +329,33 @@ namespace sd::api {
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);
         prepare_hires_program(request);
+        request.flags["image_batch"] = !video && image.batch_size > 1;
+        if (!video && image.batch_size > 1) {
+            const auto version = definition.version;
+            if ((version != VERSION_SD1 && version != VERSION_SD2 && version != VERSION_SDXL) ||
+                fields.at("entry") != "image" || image.init_image.data || image.control_image.data ||
+                request.flags.at("hires").get<bool>() || use_apg ||
+                (method != EULER_SAMPLE_METHOD && method != DPMPP2M_SAMPLE_METHOD))
+                throw dgl::Error(SD_STATUS_UNSUPPORTED, "batch_size > 1 requires SD1/SD2/SDXL text-to-image with Euler or DPM++ 2M, without hires, control or APG");
+            values["batch_size"] = image.batch_size;
+            std::string noise;
+            for (int i = 0; i < image.batch_size; ++i) {
+                const auto key = "image_seed_" + std::to_string(i);
+                values[key] = batch_seeds ? batch_seeds[i] : int64_t((uint64_t(seed) + i) & INT64_MAX);
+                if (i)
+                    noise += ", ";
+                noise += "tensor::randn_like(image_base, rng = make_rng(rng_type, seed = " + key + "))";
+            }
+            fields["batch_noise"] = noise;
+        }
         fields["variables"] = variables(values);
         fields["inputs"]    = input_names(program);
         program.source      = request.render(fields.at("entry"));
         return program;
     }
 
-    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed) {
-        return generation_program(context, image, explicit_options, seed, nullptr);
+    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const int64_t* batch_seeds) {
+        return generation_program(context, image, explicit_options, seed, nullptr, batch_seeds);
     }
 
     GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed) {

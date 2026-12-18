@@ -6,6 +6,12 @@ var {
 
 {% include "image_helpers" %}
 
+{% if flags.image_batch %}
+fn decode_sample(index, args) {
+    item = args.latent[:, :, :, index:index + 1]
+    return vae_decode(args.vae, {{to_vae}}(args.vae, item){{vae_run_options}})
+}
+{% endif %}
 fn main({{inputs}}) {
     base_model = {{model_loader}}(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
@@ -20,7 +26,12 @@ fn main({{inputs}}) {
 {% else %}
     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
 {% endif %}
+{% if flags.image_batch %}
+    noise = tensor::concat([{{batch_noise}}], axis = 3)
+    base = tensor::zeros_like(noise)
+{% else %}
     base = image_base
+{% endif %}
 {% if flags.control_image %}
     control_pixels = image::to_f32(fit_canvas(input_control, width, height, mode = "nearest"), channels = 3)
 {% if flags.native_control %}
@@ -76,7 +87,9 @@ fn main({{inputs}}) {
 {% else %}
     sampler_rng = make_rng(sampler_rng_type, seed = seed)
 {% endif %}
-{% if flags.hidream_o1 %}
+{% if flags.image_batch %}
+    start = add_noise(guided, base, noise, sigma = sigmas[0])
+{% elif flags.hidream_o1 %}
     start = add_noise(guided, base, tensor::mul(tensor::randn_like(base, rng = rng), eta), sigma = sigmas[0])
 {% else %}
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
@@ -85,6 +98,10 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "image_hires" %}
 {% endif %}
+{% if flags.image_batch %}
+    image = map(tensor::to_list(tensor::arange(0, batch_size)), process = decode_sample, args = {vae = vae, latent = latent})
+{% else %}
     image = vae_decode(vae, {{to_vae}}(vae, {{result_latent}}){{vae_run_options}})
+{% endif %}
     return {image = image, latent = {{result_latent}}}
 }

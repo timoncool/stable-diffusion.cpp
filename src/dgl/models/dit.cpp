@@ -348,7 +348,12 @@ namespace sd::dgl::models {
                                              ? std::vector<float>{step.semantic_sigma * TIMESTEPS, base_times.front()}
                                          : separate_audio_time ? process_ltxav_video_timesteps(base_times, step.base, step.mask)
                                                                : process_timesteps(base_times, step.base, step.mask);
-        auto input                     = x * scaling[2];
+        if (unet_batch && shape.back() > 1 && times.size() == 1) {
+            if (!supports_batched_cfg())
+                throw std::runtime_error("backend does not support batched UNet normalization");
+            times.resize(shape.back(), times.front());
+        }
+        auto input = x * scaling[2];
         if (step.mask_input)
             step.blend_mask(input);
         sd::Tensor<float> cached;

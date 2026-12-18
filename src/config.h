@@ -159,6 +159,8 @@ namespace sd {
         float strength{};
         int64_t seed{};
         int batch_count{};
+        int batch_size = 1;
+        const char* batch_seeds{};
         sd::Image control_image{};
         float control_strength{};
         sd::TilingConfig vae_tiling_params{};

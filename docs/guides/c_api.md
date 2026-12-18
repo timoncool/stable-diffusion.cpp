@@ -440,7 +440,9 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `audio_vae_path` | `string` | context |
 | `auto_fit` | `bool` | context |
 | `backend` | `string` | context, upscaler |
-| `batch_count` | `int` | image |
+| `batch_count` | `int` | image, sequential passes |
+| `batch_size` | `int` | images per UNet pass (1–8, default 1); SD1/2/XL text-to-image with Euler or DPM++ 2M, no hires/control/APG |
+| `batch_seeds` | `string` | optional comma-separated nonnegative signed 64-bit seeds in result order, exactly batch_count × batch_size; otherwise increment from seed |
 | `batched_cfg` | `bool` | context |
 | `cache.bn_compute_blocks` | `int` | image, video |
 | `cache.end_percent` | `float` | image, video |

@@ -1,6 +1,7 @@
 #include "api/generation.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <random>
@@ -224,6 +225,30 @@ namespace sd::api {
         return int64_t((uint64_t(entropy()) << 32 | entropy()) & INT64_MAX);
     }
 
+    static std::vector<int64_t> image_seeds(const ImageConfig& image) {
+        std::vector<int64_t> seeds;
+        if (!image.batch_seeds)
+            return seeds;
+        const char* pos = image.batch_seeds;
+        const char* end = pos + std::char_traits<char>::length(pos);
+        const auto expected = uint64_t(image.batch_size) * image.batch_count;
+        for (;;) {
+            int64_t value = 0;
+            const auto parsed = std::from_chars(pos, end, value);
+            if (parsed.ec != std::errc{} || value < 0 || seeds.size() >= expected)
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid batch_seeds");
+            seeds.push_back(value);
+            if (parsed.ptr == end)
+                break;
+            if (*parsed.ptr != ',')
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "expected comma-separated batch_seeds");
+            pos = parsed.ptr + 1;
+        }
+        if (seeds.size() != expected)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "expected batch_count * batch_size seeds");
+        return seeds;
+    }
+
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** out) {
         GenerationRun request(context);
         FileAccessScope access(context.execution.file_access);
@@ -238,12 +263,17 @@ namespace sd::api {
             config.image.sample_params.sample_steps = *sampling.default_sample_steps;
         if (sampling.default_txt_cfg && !is_set(snapshot.get(), "sample.guidance.txt_cfg"))
             config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
-        const auto seed = resolved_seed(config.image.seed);
+        const auto seeds = image_seeds(config.image);
+        const auto seed = seeds.empty() ? resolved_seed(config.image.seed) : seeds.front();
+        const auto size = config.image.batch_size;
         auto result     = std::make_unique<sd_result_t>();
         for (int i = 0; i < config.image.batch_count; ++i) {
             if (context.cancellation.load() == SD_CANCEL_NEW_LATENTS)
                 break;
-            auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
+            const auto offset = uint64_t(i) * size;
+            const auto first = seeds.empty() ? int64_t((uint64_t(seed) + offset) & INT64_MAX) : seeds[offset];
+            auto program = image_program(context, config.image, snapshot.get(), first,
+                                         seeds.empty() ? nullptr : seeds.data() + offset);
             auto value   = request.execute_program(program);
             append_program_image(*result, value, program.source);
         }

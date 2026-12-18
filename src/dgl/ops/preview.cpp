@@ -18,6 +18,14 @@
 
 namespace sd::dgl::ops {
     static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, RunEvents& events, bool is_noisy) {
+        // A single sampling event carries the ordered previews of all UNet samples.
+        if (sd_version_is_unet(version) && latents.dim() == 4 && latents.shape()[3] > 1) {
+            for (int64_t i = 0; i < latents.shape()[3]; ++i) {
+                events.check_cancelled();
+                preview_image(step, sd::ops::slice(latents, 3, i, i + 1), version, preview_mode, decoder, events, is_noisy);
+            }
+            return;
+        }
         bool is_video           = preview_latent_tensor_is_video(latents);
         uint32_t dim            = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
         const bool sefi         = sd_version_is_sefi_image(version);
