@@ -12,6 +12,25 @@
 #include "core/util.h"
 
 namespace sd {
+    // Freeing a scheduler may synchronize Vulkan. If submission fails during
+    // destruction, the scheduler is already partly freed and must never be retried.
+    static bool free_scheduler_once(ggml_backend_sched_t& scheduler) noexcept {
+        auto retiring = scheduler;
+        scheduler     = nullptr;
+        if (!retiring) {
+            return true;
+        }
+        try {
+            ggml_backend_sched_free(retiring);
+            return true;
+        } catch (const std::exception& error) {
+            LOG_ERROR("scheduler cleanup failed: %s", error.what());
+        } catch (...) {
+            LOG_ERROR("scheduler cleanup failed: unknown backend exception");
+        }
+        return false;
+    }
+
     struct MeasurementGraph {
         ggml_context* context = nullptr;
         std::map<std::pair<ggml_backend_t, const void*>, ggml_backend_buffer_t> external_buffers;
@@ -32,7 +51,7 @@ namespace sd {
         MeasurementScheduler(ggml_backend_sched_t scheduler, size_t capacity)
             : scheduler(scheduler), capacity(capacity) {}
 
-        ~MeasurementScheduler() { ggml_backend_sched_free(scheduler); }
+        ~MeasurementScheduler() { free_scheduler_once(scheduler); }
     };
 
     ComputeWorkspace::ComputeWorkspace(ggml_backend_t backend)
@@ -122,7 +141,9 @@ namespace sd {
             if (scheduler_ != nullptr) {
                 LOG_DEBUG("releasing workspace to grow scheduler capacity from %zu to %zu tensors", scheduler_capacity_, capacity);
             }
-            release_scheduler();
+            if (!release_scheduler()) {
+                return AllocStatus::Failed;
+            }
             // Retain enough host metadata for the largest segment seen before a workspace trim.
             size_t reserved_capacity = std::max(capacity, scheduler_capacity_);
             scheduler_               = make_scheduler(reserved_capacity, ensure_host_memory);
@@ -389,11 +410,9 @@ namespace sd {
                             ggml_backend_buft_is_host(buft) ? "RAM" : "VRAM",
                             ggml_backend_name(backend));
             }
-            ggml_backend_sched_free(scheduler_);
         }
-        scheduler_ = nullptr;
         peak_scheduler_bytes_.clear();
-        return true;
+        return free_scheduler_once(scheduler_);
     }
 
     size_t ComputeWorkspace::bytes(ggml_backend_t backend) const {

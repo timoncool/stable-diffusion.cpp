@@ -1021,6 +1021,12 @@ namespace sd {
             return {};
         }
         session.executing_ = true;
+        // A failed cache commit or workspace release can unwind into the runner's
+        // GraphEndGuard. It must see an idle session before discarding the graph.
+        struct ExecutionGuard {
+            bool& executing;
+            ~ExecutionGuard() noexcept { executing = false; }
+        } guard{session.executing_};
         ComputeResult result;
         try {
             GraphExecution execution(*this, session, task);
