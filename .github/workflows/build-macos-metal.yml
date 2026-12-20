@@ -2,7 +2,7 @@ name: Build macOS Metal engine
 
 on:
   push:
-    tags: ["engine-*"]
+    branches: [studio]
   workflow_dispatch:
     inputs:
       ref:
@@ -23,6 +23,18 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Keep the engine revision for a workflow-only change
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          if git diff --quiet HEAD^ HEAD -- . ':!.github/workflows'; then
+            git checkout --detach HEAD^
+          fi
+          git rev-parse HEAD
+          git submodule status --recursive
 
       - name: Configure and build Metal shared engine
         run: |
