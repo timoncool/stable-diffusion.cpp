@@ -209,7 +209,16 @@ Device order:
 2. Weights needed later by the current plan.
 3. Actions that reload none of the request's weights.
 4. Drops and releases before moves.
-5. The caller's preferred eviction order, then least recently used.
+5. Staged blocks whose weights all have another resident copy or a reusable
+   merged LoRA cache. A single missing weight can force a file read on reuse.
+6. For an upload that can take over a staging buffer, an exact match in
+   buffer type and size.
+7. The caller's preferred eviction order, then least recently used.
+
+On a single discrete Vulkan device, the reported heap usage can lag a
+release. The allocator also checks the decrease in tracked residency
+against the free space measured before reclaim. It subtracts growth of
+the idle buffer pool and still enforces the configured VRAM budget.
 
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
@@ -217,7 +226,20 @@ compute copies, then least recently used.
 CUDA and HIP register CPU allocations on demand. Each storage block or merged
 cache owns one registration across all its aliases. A prefetched file batch
 transfers its registration to the store on adoption. The execution thread
-registers the buffer before an early upload can be queued by the reader.
+registers CUDA buffers before queuing the read. On HIP it waits until the
+upload has a device destination, then registers the source before publishing
+the upload to the reader. This keeps distant read-ahead batches pageable.
+On Linux with the bundled HIP backend, registered weights are copied by a
+kernel on the upload stream. This avoids stale SDMA reads observed when
+registered pages migrated during a transfer. Aligned prefetch copies start
+with one workgroup to limit interference with concurrent attention. Each
+device times three pairs of transfers of at least 16 MiB, alternating
+one and two workgroups. It switches to two if throughput improves by more
+than 20% in at least two pairs. The queue checks completed timings on later
+submissions without synchronizing the stream. Synchronous copies and
+unaligned byte copies use the larger grid. If the mapping is unavailable,
+the uploader copies through a bounded temporary buffer. Native HIP host
+buffers still use the normal asynchronous copy.
 An out-of-memory result runs the RAM planner over registrations in the same
 backend. The current component, components needed as soon or sooner, leased
 weights and outstanding prefetch sources stay registered. Unregistration
@@ -313,14 +335,38 @@ of source metadata. Each read batch can use up to 1 GiB including reader
 scratch and up to four configured loader threads. Read-ahead can overlap
 compute on a backend that requires synchronous uploads. The host budget
 limits how many batches can be in flight.
-The segment adopts the host block for CPU params or the uploaded device block
-for CUDA params. It can queue a new upload from a ready CPU block as device
-capacity becomes available.
+
+The segment can adopt the host block for CPU params. Early file uploads
+require asynchronous transfers, events, a usable pinned host buffer type
+and a non-host default device buffer type. The segment can adopt an upload
+as parameter storage when the parameter and compute backends match and the
+weight uses that default buffer type. If the upload is unavailable, the
+reader can still fetch the file data for normal weight preparation.
+
+Each segment has one file job. On discrete GPUs with ordered submissions,
+distant reads that support early upload wait for the full 1 GiB read budget.
+This keeps small tensors from taking the only file job while the larger weights
+still need space. When the next segment stores its parameters in RAM, it can
+request space for a full batch within the configured RAM limit. Reclaim first
+tries to free host copies whose weights are already on the device. It can
+leave room for another read, but only the current batch has to fit.
+Integrated GPUs and backends without ordered submissions can still upload
+ahead and wait on the host for file transfers to finish.
+
+Model read-ahead and segment read-ahead can each hold part of a segment.
+For Vulkan device parameter storage, normal preparation can combine both sets of
+weights into one allocation. This preserves the block sizes that later uploads
+can reuse after eviction. If the component's raw weights alone exceed the
+combined explicit RAM and VRAM limits, early file uploads take priority.
+This check only guides scheduling. Actual allocations still go through the
+normal memory budget checks.
 
 When a batch reaches the next segment, the execution thread can allocate
 its device destination if the upload path supports the host buffer and capacity permits.
-If the read has finished, the execution thread queues the upload. Otherwise
-the reader queues it when the read completes, then starts the next read.
+If the read has finished, the execution thread queues the upload. On Vulkan
+it submits the ready batch with the current segment's compute work, after
+setting up later read-ahead buffers. If the read is still pending, the
+reader queues the upload when the read completes, then starts the next read.
 Reclaim can release a speculative device allocation while keeping its host
 batch available for the segment.
 When the destination needs a separate allocation, the normal weight
@@ -328,7 +374,7 @@ preparation path copies from the prefetched host tensors. ZIP
 entries use the synchronous reader because a shared entry can decompress to
 more bytes than the requested tensor.
 
-The execution thread waits for the segment's own batch before activation.
+The execution thread waits for the segment's own file batch before activation.
 Destroying a read ticket cancels a queued read or waits for an active one.
 The batch waits for outstanding uploads before releasing its buffers. Parameters
 bound to a file mapping read from that mapping. The prefetched tensors
@@ -374,3 +420,48 @@ so neither keeps the other alive.
 request can release the request's own weights when the plan counts their reload
 bytes, so loading and staging repeat until a pass leaves every weight in place.
 During a merge, only compute copies and in-place targets are pinned.
+
+For a single scheduler split that writes all outputs directly into the
+graph-cut cache, the CPU can submit the next segment before the GPU
+finishes the current one. The backend must explicitly support ordered
+execution and nonblocking event queries. Queue order protects reuse of
+the compute arena and cut buffers. The measurement scheduler can size
+the next graph without synchronizing the backend. Replacing live storage,
+writing host inputs into the arena or returning cuts to the general pool
+requires waiting for earlier work. Evaluation callbacks and output capture
+keep the synchronous path.
+
+A completion event keeps each submission's graph context and extension plan
+alive. Compute copies and unshared weights read directly from storage on
+the same device queue can record their last reader and release their leases
+immediately. This includes read-only weights with the current LoRA version.
+During a merge or on a version mismatch the runner keeps the leases until
+the segment finishes. Replacing or freeing storage waits for the last reader.
+On devices with separate host and device buffer types, an evicted compute
+copy can hand its buffer and any last-reader event to a pending upload of
+the same size and buffer type.
+
+Device-side event waits are a separate capability. The upload queue waits
+for the last reader before overwriting a buffer. For uploads from persistent
+host storage or a merged LoRA cache, the compute queue waits for the upload
+event. The same event protects the host allocation and its registration until
+the copy completes, even if the cache is evicted immediately after upload
+submission.
+Without device-side waits, the host waits for the corresponding event.
+Vulkan and Windows CUDA submit the current segment before waiting on the
+host for the last reader of a reused buffer. This keeps Vulkan upload
+events on the transfer queue for both direct and staged uploads and
+avoids serializing CUDA copies under WDDM. The compute queue can still
+wait on the upload event. When one Vulkan segment needs both a file
+upload and an upload from resident storage, the host waits for both before
+publishing them. A device wait would also queue a transfer-side wait,
+which can put the current compute behind the following segment's upload.
+If Vulkan prefetch cannot use a buffer after
+reclaim hands it off, the job keeps its memory charged until it releases
+the buffer after submission or during cancellation.
+
+CUDA, ROCm, MUSA and Metal provide both capabilities when events are
+available. Vulkan enables them for asynchronous execution without forced
+serialization, performance logging or result checking. The Vulkan backend
+retains event resources until the command buffers using them can be recycled.
+Backends that do not opt in, including SYCL, synchronize between segments.

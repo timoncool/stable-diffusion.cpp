@@ -8,7 +8,7 @@
 
 #include "core/alloc_status.h"
 #include "core/workspace_lifetime.h"
-#include "ggml-backend.h"
+#include "core/ggml_compat.h"
 
 namespace sd {
     using CheckHostMemory = std::function<bool(size_t bytes, bool require_available)>;
@@ -61,6 +61,9 @@ namespace sd {
             bool reuse_scheduler,
             const CheckHostMemory& ensure_host_memory);
         bool synchronize(bool finish = false) noexcept;
+#ifndef SD_USE_UPSTREAM_GGML
+        ggml_backend_submission_t defer_segment();
+#endif
         bool segment_end() noexcept;
         bool release();
         bool active() const { return segment_.active(); }

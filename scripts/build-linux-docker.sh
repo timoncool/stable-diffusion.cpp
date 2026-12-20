@@ -86,6 +86,7 @@ if [ "${1:-}" = "--inside" ]; then
   fi
   if [ "$build" = "vulkan" ]; then
     test -f "$stage/libggml-vulkan.so"
+    bash scripts/ci-vulkan.sh check build "$stage/libggml-vulkan.so"
   fi
   if ls "$stage"/libggml.so* "$stage"/libggml-base.so* 2>/dev/null; then
     echo "[ERROR] unprefixed libggml.so found in stage"
@@ -98,6 +99,12 @@ if [ "${1:-}" = "--inside" ]; then
   fi
   for f in "$stage"/*.so*; do
     [ -L "$f" ] && continue
+    # Libraries are shipped from the build tree. Do not leak a toolkit or host path.
+    dynamic="$(readelf -d "$f")"
+    if grep -E '\((RPATH|RUNPATH)\)' <<<"$dynamic" | grep -Eq '(\[|:)/'; then
+      echo "[ERROR] absolute loader path in $f"
+      exit 1
+    fi
     if readelf -d "$f" | grep -E 'libnccl|NEEDED.*\[libggml\.so|NEEDED.*\[libggml-base\.so'; then
       echo "[ERROR] forbidden dependency in $f"
       readelf -d "$f" | grep NEEDED

@@ -121,6 +121,8 @@ namespace sd::weights {
         // Loads, stages and merges the weights; on success the caller holds their leases.
         AllocStatus prepare(const std::vector<ggml_tensor*>& tensors, bool prefetch_upload = false);
         void release(const std::vector<ggml_tensor*>& tensors);
+        bool release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                           const std::shared_ptr<ggml_backend_event>& event);
         void evict_session_copies(const std::vector<ggml_tensor*>& tensors);
         bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors, ggml_backend_t compute_backend);
         ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const;
@@ -199,6 +201,7 @@ namespace sd::weights {
         PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const override;
         std::vector<PrefetchCandidate> prefetch_candidates(const std::vector<TensorState*>& states, bool files_only, bool model) const;
         PrefetchPublication file_publication(const TensorState& state) const;
+        static bool use_streaming_prefetch(ggml_backend_t backend);
         bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) override;
         bool admit_device(const DeviceAdmission& device) override;
         void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) override;
@@ -273,7 +276,8 @@ namespace sd::weights {
         bool can_mmap_storage(const TensorState& state) const;
         size_t host_weight_bytes() const;
         // Executes the first RAM reclaim action the planner allows.
-        bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const PriorityLimit* limit);
+        bool evict_host_weight_block(const Request& request);
+        bool make_room_for_host_weights(size_t bytes, size_t& available);
         using HostPins = std::unordered_map<uintptr_t, HostPin*>;
         // With pins, the planner ranks only these registrations and leaves the RAM copies in place.
         Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins = nullptr) const;

@@ -62,7 +62,8 @@ namespace sd {
     void ComputeWorkspace::set_extra_backends(const std::vector<ggml_backend_t>& backends) {
         if (extra_backends_ != backends) {
             GGML_ASSERT(!active());
-            release();
+            if (!release())
+                throw std::runtime_error("cannot change backends while scheduler cleanup is pending");
             extra_backends_ = backends;
         }
     }
@@ -359,6 +360,16 @@ namespace sd {
         }
         return result;
     }
+
+#ifndef SD_USE_UPSTREAM_GGML
+    ggml_backend_submission_t ComputeWorkspace::defer_segment() {
+        GGML_ASSERT(active() && scheduler_);
+        auto submission = ggml_backend_sched_defer(scheduler_);
+        if (submission)
+            segment_.reset();
+        return submission;
+    }
+#endif
 
     bool ComputeWorkspace::synchronize(bool finish) noexcept {
         try {

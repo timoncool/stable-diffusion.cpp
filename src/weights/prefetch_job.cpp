@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <iterator>
 
+#include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 #include "core/progress.h"
 #include "core/util.h"
@@ -64,12 +65,17 @@ namespace sd::weights {
     struct StagedBuffer {
         PrefetchReservations::Reservation memory;
         std::unique_ptr<ComputeStagingBlock> block;
+        TransferEvent previous_read;
 
         StagedBuffer() = default;
         StagedBuffer(StagedBuffer&&) = default;
         ~StagedBuffer() {
             if (!block)
                 return;
+            // A canceled upload can return its destination before the copy
+            // stream has consumed the dependency on the previous reader.
+            if (previous_read)
+                ggml_backend_event_synchronize(previous_read.get());
             if (block->buffer)
                 ggml_backend_buffer_free(block->buffer);
             if (block->staging_ctx)
@@ -82,6 +88,8 @@ namespace sd::weights {
         ggml_backend_t backend;
         UploadPhase phase = UploadPhase::BeforeCompute;
         PendingTransfer transfer;
+        bool wait_on_device = false;
+        bool ready_file = false;
         std::vector<StagedBuffer> buffers;
 
         UploadGroup(PrefetchSource source, ggml_backend_t backend, ggml_backend_t queue)
@@ -135,6 +143,7 @@ namespace sd::weights {
                     return {};
             }
             block->buffer = reuse->buffer.release();
+            allocation.previous_read = std::move(reuse->last_use);
             LOG_DEBUG("weight prefetch reused %.2f MiB of staging storage for prefetch on %s",
                       reuse->bytes / (1024.0 * 1024.0), ggml_backend_name(backend));
         } else {
@@ -290,6 +299,29 @@ namespace sd::weights {
             return false;
 
         auto group = std::make_unique<UploadGroup>(PrefetchSource::Resident, backend, queue);
+        if (buffer.last_use) {
+            // CUDA initializes quantization padding on the host thread's default
+            // stream during tensor allocation, before the upload is submitted.
+            const bool writes_padding = sd_backend_is_cuda_family(backend) && std::any_of(states.begin(), states.end(), [&](const auto* state) {
+                return ggml_is_quantized(state->tensor->type) &&
+                       ggml_backend_buft_get_alloc_size(type, state->tensor) > ggml_nbytes(state->tensor);
+            });
+            if (writes_padding) {
+                ggml_backend_event_synchronize(buffer.last_use.get());
+                buffer.last_use.reset();
+            } else {
+                // A Vulkan device wait opens a compute command buffer on the upload
+                // backend, so even transfer completion events then wait for compute.
+                group->wait_on_device = ggml_backend_supports_device_event_wait(queue) && !sd_backend_is(queue, "Vulkan");
+#ifdef _WIN32
+                // Reciprocal CUDA stream waits can serialize copies under WDDM.
+                if (sd_backend_is(queue, "CUDA"))
+                    group->wait_on_device = false;
+#endif
+                if (!group->wait_on_device)
+                    group->phase = UploadPhase::AfterCompute;
+            }
+        }
         for (auto first = states.begin(); first != states.end();) {
             auto last = std::next(first);
             size_t chunk_bytes = tensor_bytes(type, (*first)->tensor);
@@ -305,8 +337,7 @@ namespace sd::weights {
             group->buffers.push_back(std::move(staging));
             first = last;
         }
-        if (sd_backend_is(backend, "Vulkan") || sd_backend_uses_host_registration(backend)) {
-            const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        if (const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend))) {
             for (auto* state : states) {
                 const auto& entry = entries_.at(state);
                 const auto& source = entry.merged ? entry.merged->tensor : *state->tensor;
@@ -392,18 +423,23 @@ namespace sd::weights {
             return;
         }
 
+        std::vector<TensorState*> protected_states;
+        if (plan.reclaim_host) {
+            for (const auto& entry : plan.entries)
+                protected_states.push_back(entry.state);
+        }
         auto allocate_host = [&](ggml_backend_buffer_type_t type) {
             const auto main = context_bytes(type, host->context.get());
             const auto bytes = main + std::min(separate_bytes, SIZE_MAX - main);
             return scratch <= MAX_WEIGHT_BLOCK_BYTES && bytes <= MAX_WEIGHT_BLOCK_BYTES - scratch &&
-                   policy.admit_host(bytes + scratch, 0) && host->allocate(type);
+                   policy.admit_host(bytes + scratch, 0, plan.reclaim_host ? &protected_states : nullptr) && host->allocate(type);
         };
         if ((!use_pinned || !allocate_host(pinned)) && !allocate_host(cpu)) {
             erase_entries(PrefetchSource::File);
             return;
         }
 
-        if (dynamic_pin && !upload.empty())
+        if (dynamic_pin && !upload.empty() && !sd_backend_is(backend, "ROCm"))
             policy.pin_host(*upload.front(), host->buffer.get(), host->pin);
         size_t bytes = 0, pageable = 0;
         for (auto* buffer : {host->buffer.get(), host->read_ahead_buffer.get()}) {
@@ -488,11 +524,19 @@ namespace sd::weights {
                 return;
             group->buffers.push_back(std::move(staging));
 
-            // Whichever side sees both a completed read and a destination submits the copy.
+            // Keep distant HIP read-ahead batches pageable until they have a destination.
+            if (sd_backend_is(backend, "ROCm"))
+                policy.pin_host(*upload.front(), host_->buffer.get(), host_->pin);
+
+            // A ready Vulkan batch can wait for the compute submission hook. Starting it
+            // here would run the transfer during setup of the next read-ahead buffers.
             // Keep the lock inside the callback so drop_host() can join the reader on failure.
             std::lock_guard<std::mutex> lock(upload_mutex_);
-            if (host_->ready)
-                resources.file_transfers.submit(group->transfer, upload_copies(*group));
+            if (host_->ready) {
+                group->ready_file = sd_backend_is(backend, "Vulkan");
+                if (!group->ready_file)
+                    resources.file_transfers.submit(group->transfer, upload_copies(*group));
+            }
             uploads_.push_back(std::move(group));
         });
     }
@@ -516,17 +560,43 @@ namespace sd::weights {
         return copies;
     }
 
+    void PrefetchJob::defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer) {
+        if (!buffer.buffer || !buffer.last_use || !sd_backend_is(backend, "Vulkan"))
+            return;
+        // A rejected handoff still occupies device memory but provides no weight copies.
+        auto pending = std::make_unique<StagedBuffer>();
+        pending->block = std::make_unique<ComputeStagingBlock>();
+        pending->block->compute_backend = backend;
+        pending->block->buffer = buffer.buffer.release();
+        pending->previous_read = std::move(buffer.last_use);
+        pending->memory = reservations.reserve_staging(*pending->block);
+        deferred_release_ = std::move(pending);
+    }
+
     bool PrefetchJob::submit(WeightTransfer& uploader, UploadPhase phase) {
+        if (phase == UploadPhase::AfterCompute)
+            deferred_release_.reset();
         for (const auto& group : uploads_) {
-            if (group->source != PrefetchSource::Resident || group->transfer.submitted)
+            // Other file groups belong to the reader, which may still be submitting them.
+            if ((group->source != PrefetchSource::Resident && !group->ready_file) || group->transfer.submitted)
                 continue;
             if (phase == UploadPhase::BeforeCompute && group->phase == UploadPhase::AfterCompute)
                 return false;
             const auto copies = upload_copies(*group);
+            for (const auto& staging : group->buffers) {
+                if (!staging.previous_read)
+                    continue;
+                if (group->wait_on_device)
+                    ggml_backend_event_wait(group->transfer.queue, staging.previous_read.get());
+                else
+                    ggml_backend_event_synchronize(staging.previous_read.get());
+            }
             uploader.submit(group->transfer, copies);
             size_t bytes = 0;
-            for (const auto& staging : group->buffers)
+            for (auto& staging : group->buffers) {
+                staging.previous_read.reset();
                 bytes += ggml_backend_buffer_get_size(staging.block->buffer);
+            }
             LOG_DEBUG("weight prefetch queued segment prefetch (%6.2f MB, %zu tensors) to %s",
                       bytes / (1024.f * 1024.f), copies.size(), ggml_backend_name(group->backend));
         }
@@ -606,10 +676,44 @@ namespace sd::weights {
         return true;
     }
 
-    void PrefetchJob::commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch) {
+    void PrefetchJob::commit(WeightStore& store, const PrefetchPolicy& policy, uint64_t epoch, ggml_backend_t consumer) {
+        // A Vulkan device wait also opens a transfer command buffer. In a mixed batch
+        // it can order this segment behind the next file upload. We already have to
+        // wait on the host for the file buffer before publishing it.
+        const bool mixed_vulkan = host_ && consumer && sd_backend_is(consumer, "Vulkan") &&
+                                  std::any_of(uploads_.begin(), uploads_.end(), [](const auto& group) {
+                                      return group->source == PrefetchSource::File;
+                                  });
         for (const auto& group : uploads_) {
-            if (group->source == PrefetchSource::Resident)
+            if (group->source != PrefetchSource::Resident)
+                continue;
+            // The host allocation must retain the upload event until it can be freed.
+            const bool ordered = !mixed_vulkan && consumer == group->backend && group->transfer.event && ggml_backend_supports_device_event_wait(consumer) &&
+                                 std::all_of(group->buffers.begin(), group->buffers.end(), [&](const auto& staging) {
+                                     const auto& tensors = staging.block->staged_tensors;
+                                     return std::all_of(tensors.begin(), tensors.end(), [&](const auto& item) {
+                                         auto* state = item.first;
+                                         if (const auto& merged = entries_.at(state).merged)
+                                             return merged->pin && ggml_backend_buffer_is_host(merged->tensor.buffer);
+                                         const auto* storage = state->storage_copy();
+                                         return storage && !storage->shared && storage->buffer &&
+                                                storage->buffer == state->tensor->buffer && ggml_backend_buffer_is_host(storage->buffer);
+                                     });
+                                 });
+            if (!ordered) {
                 WeightTransfer::wait(group->transfer);
+                continue;
+            }
+            ggml_backend_event_wait(group->backend, group->transfer.event.get());
+            for (const auto& staging : group->buffers) {
+                for (const auto& pair : staging.block->staged_tensors) {
+                    auto* pin = pair.first->host_pin(entries_.at(pair.first).merged.get());
+                    if (pin->upload_queue != group->transfer.queue)
+                        pin->wait_upload();
+                    pin->upload_queue = group->transfer.queue;
+                    pin->upload       = group->transfer.event;
+                }
+            }
         }
         if (host_ && !wait_host())
             drop_host();
@@ -660,8 +764,13 @@ namespace sd::weights {
                     if (from_file)
                         entries_.erase(state);
                 }
+                block->upload = group->transfer.event;
                 store.commit_compute(std::move(block), epochs, epoch);
             }
+            // An abandoned group still waits in its destructor. The store owns
+            // both sides of a successfully published device transfer.
+            if (!from_file)
+                group->transfer = {};
         }
         uploads_.clear();
         erase_entries(PrefetchSource::Resident);

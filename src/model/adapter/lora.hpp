@@ -109,6 +109,7 @@ struct LoraModel : public GGMLRunner {
         weights->set_n_threads(n_threads);
         metadata_alpha      = -1.f;
         const auto metadata = weights->loader().file_metadata(source_file);
+        const auto sources = weights->loader().file_tensors(source_file, source_version);
         const auto alpha    = metadata.find("alpha");
         // Converters that write "baked_scale" have already folded alpha / rank into lora_up.
         const bool baked_scale = metadata.count("baked_scale") != 0;
@@ -120,10 +121,33 @@ struct LoraModel : public GGMLRunner {
                     throw std::invalid_argument("invalid alpha");
                 }
             } catch (const std::exception&) {
-                LOG_ERROR("invalid LoRA alpha metadata '%s' in '%s'", alpha->second.c_str(), file_path.c_str());
-                return false;
+                // Some fused QKV adapters document the different ranks in the
+                // metadata string. It is not a global scale. Accept only when
+                // every projection brings its own scalar, never infer a scale.
+                metadata_alpha = -1.f;
+                bool explicit_scales = false;
+                for (const auto& entry : sources) {
+                    const auto& name = entry.first;
+                    if (ends_with(name, ".alpha") || ends_with(name, ".scale"))
+                        continue;
+                    const auto stem = name.substr(0, name.rfind('.'));
+                    const auto has_scalar = [&](const char* suffix) {
+                        const auto it = sources.find(stem + suffix);
+                        return it != sources.end() && it->second.nelements() == 1;
+                    };
+                    explicit_scales = (ends_with(name, ".lora_up") || ends_with(name, ".lora_down")) &&
+                                      (has_scalar(".alpha") || has_scalar(".scale"));
+                    if (!explicit_scales)
+                        break;
+                }
+                if (!explicit_scales) {
+                    LOG_ERROR("invalid LoRA alpha metadata '%s' in '%s'", alpha->second.c_str(), file_path.c_str());
+                    return false;
+                }
+                LOG_VERBOSE("LoRA '%s' uses explicit per-projection scalars", file_path.c_str());
             }
-            LOG_VERBOSE("LoRA '%s' uses metadata alpha %.6g when tensor alpha/scale is absent", file_path.c_str(), metadata_alpha);
+            if (metadata_alpha >= 0.f)
+                LOG_VERBOSE("LoRA '%s' uses metadata alpha %.6g when tensor alpha/scale is absent", file_path.c_str(), metadata_alpha);
         }
         if (sd_version_is_minimax_h3(source_version)) {
             for (const auto& entry : weights->loader().file_tensors(source_file)) {
@@ -134,7 +158,6 @@ struct LoraModel : public GGMLRunner {
                 }
             }
         }
-        const auto sources = weights->loader().file_tensors(source_file, source_version);
         std::map<std::string, ggml_tensor*> tensors;
         std::map<std::string, ggml_tensor*> scalars;
         std::set<std::string> scalar_names;

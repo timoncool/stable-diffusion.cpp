@@ -11,7 +11,7 @@ namespace sd::weights {
         return current == current_.end() ? key.second : key.second - std::min(key.second, current->second);
     }
 
-    void WeightPrefetcher::enter(uintptr_t session, size_t segment) {
+    void WeightPrefetcher::enter(uintptr_t session, size_t segment, ggml_backend_t consumer) {
         current_model_.start();
         current_[session] = segment;
         const Segment key{session, segment};
@@ -22,7 +22,7 @@ namespace sd::weights {
         try {
             auto& job = *it->second;
             job.submit(transfers_, UploadPhase::AfterCompute);
-            job.commit(store_, policy_, store_.next_use_epoch());
+            job.commit(store_, policy_, store_.next_use_epoch(), consumer);
             if (job.empty())
                 jobs_.erase(it);
         } catch (...) {
@@ -138,6 +138,7 @@ namespace sd::weights {
                 const bool admitted = reserve(uploads, !has_file_upload);
                 if (admitted || (has_file_upload && !resident.empty() && reserve(resident, true)))
                     job->prepare_uploads(policy_, resources, plan, buffer, admitted && has_file_upload);
+                job->defer_release(reservations_, request.compute_backend, buffer);
             }
         }
         if (job->has_uploads())

@@ -11,6 +11,7 @@ rem   scripts\build-windows.cmd <output folder> <build folder> [cuda13|cuda12|vu
 setlocal
 set "OUT=%~1"
 set "BUILD=%~2"
+set "CUDA_ARGS="
 set "BACKEND=%~3"
 if "%BACKEND%"=="" set "BACKEND=cuda13"
 if "%OUT%"=="" (echo [ERROR] output folder & exit /b 1)
@@ -52,8 +53,9 @@ goto :configure
 where cl >nul 2>&1 || (echo [ERROR] MSVC is not set up for %BACKEND% & exit /b 1)
 cd /d "%~dp0.."
 for /f %%c in ('git rev-parse --short^=7 HEAD') do set "COMMIT=%%c"
-set "FRESH="
-if not exist "%BUILD%\CMakeCache.txt" set "FRESH=--fresh"
+rem Never reuse compiler detection or a precompiled header from an older ggml.
+set VSLANG=1033
+set "FRESH=--fresh"
 set "CCACHE_ARGS="
 where ccache >nul 2>&1 && set "CCACHE_ARGS=-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
 set "JOBS=24"
@@ -77,7 +79,10 @@ if defined CUDA_ARGS (
 )
 echo [..] build (log %OUT%-build.log)
 cmake --build "%BUILD%" -j %JOBS% > "%OUT%-build.log" 2>&1 || (echo [ERROR] build, see %OUT%-build.log & exit /b 1)
-if exist "%OUT%" rmdir /s /q "%OUT%"
+if /i "%BACKEND%"=="vulkan" (
+  powershell -NoProfile -Command "foreach ($f in 'ggml\src\ggml-vulkan\vulkan-shaders.spv\matmul_bf16_cm1.spv','bin\ggml-vulkan.dll') { $p = Join-Path $env:BUILD $f; if (!(Test-Path -LiteralPath $p) -or ![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($p)).Contains('SPV_KHR_bfloat16')) { throw ('Missing native BF16 shader in ' + $p) } }" || exit /b 1
+)
+if exist "%OUT%" (echo [ERROR] Use a new output directory & exit /b 1)
 mkdir "%OUT%" || exit /b 1
 for %%f in ("%BUILD%\bin\*.dll") do if exist "%%f" copy /y "%%f" "%OUT%\" >nul
 if not exist "%OUT%\stable-diffusion.dll" (echo [ERROR] no stable-diffusion.dll in %BUILD%\bin & exit /b 1)

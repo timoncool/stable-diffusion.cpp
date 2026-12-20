@@ -2,7 +2,7 @@ name: Build macOS Metal engine
 
 on:
   push:
-    branches: [studio]
+    tags: ["engine-*"]
   workflow_dispatch:
     inputs:
       ref:
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref_name }}
+          ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
 
       - name: Configure and build Metal shared engine
@@ -36,7 +36,9 @@ jobs:
             -DSD_BUILD_SHARED_GGML_LIB=ON \
             -DBUILD_SHARED_LIBS=ON \
             -DGGML_BACKEND_DL=ON \
-            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 \
+            -DGGML_LLAMAFILE=ON \
             -DSD_GGML_LIB_PREFIX=sd- \
             -DGGML_NATIVE=OFF \
             -DSD_METAL=ON \
@@ -75,6 +77,12 @@ jobs:
             if [ -L "$lib" ]; then continue; fi
             echo "=== otool -L $lib ==="
             otool -L "$lib"
+            lipo -verify_arch arm64 "$lib"
+            rpaths="$(otool -l "$lib" | awk '/cmd LC_RPATH/ {getline; getline; print $2}')"
+            if grep -q '^/' <<<"$rpaths"; then
+              echo "[ERROR] Absolute LC_RPATH in $lib: $rpaths"
+              exit 1
+            fi
             if otool -L "$lib" | grep -E '/Users/|/opt/homebrew/|/usr/local/|@rpath/libggml\.|@rpath/libggml-base\.'; then
               echo "[ERROR] Bad install name or dependency in $lib"
               exit 1
